@@ -990,7 +990,7 @@ extern "C" int rk_npu_rk3562_f16f16f16(
         if (op == RK_NPU_FUSE_ADD) value += rknpu2_matmul_open::bits::half_to_float(operand[index]);
         return rknpu2_matmul_open::bits::float_to_half(value);
     };
-    if (K <= int(MaxHalfTileK))
+    if (K <= int(k_tile_cap(TilePrecision::FP16)))
         return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, a, b, c,
             epilogue, TilePrecision::FP16, op, op == RK_NPU_FUSE_NONE ? nullptr : operand);
     return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c, epilogue);
@@ -1001,7 +1001,7 @@ extern "C" int rk_npu_rk3562_f16_gelu(
     const uint16_t* a, const uint16_t* b, const float* bias, uint16_t* c) {
     if (!bias) return RK_NPU_ERR_PARAM;
     if (domain && domain->ctx && domain->id == 0 && a && b && c &&
-        M > 0 && N > 0 && K > 0 && K <= int(MaxHalfTileK) &&
+        M > 0 && N > 0 && K > 0 && K <= int(k_tile_cap(TilePrecision::FP16)) &&
         uint64_t(M) * K <= PTRDIFF_MAX / sizeof(*a) && uint64_t(N) * K <= PTRDIFF_MAX / sizeof(*b)) {
         // The LUT input is scaled by 4096 before indexing. Preserve the CPU
         // epilogue for exceptional values or sums outside the integer carrier.

@@ -9,6 +9,16 @@
 extern "C" {
 #endif
 
+/* RK3562 GEMM entry points use compact row-major or batch-major host
+ * pointers.  FP16/BF16 have FP32-output entries and dedicated FP16/BF16
+ * output entries; INT8 has INT32 and FP32 output entries.  Floating-point
+ * cross-K reduction returns partials to the CPU and accumulates them in K
+ * order in FP32; INT8 accumulates modulo 2^32.  Device-side Add trees and
+ * integer reductions are RK3588 features.  Transpose, positive stride,
+ * padding, batch broadcast and native/panel layouts are also not part of
+ * this API; the plan's run_device_b() is the only device-buffer mode and
+ * expects an already CNA-packed B. */
+
 /* Single-core RK3562 INT8 GEMM, available with RK_NPU_SOC=rk3562.
  * A is M x K, B is K x N and C is M x N. All matrices are row-major
  * and must not overlap. Domain 0 is required. On error C may be partial.
@@ -42,17 +52,19 @@ int rk_npu_rk3562_bf16bf16bf16(rk_npu_iommu_domain* domain, int M, int N, int K,
  */
 int rk_npu_rk3562_tf32tf32f32(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                              const float* A, const float* B, float* C);
-/* For K <= 4096, the NPU applies optional multiply/add and writes FP16 directly.
- * For larger K, the CPU accumulates FP32 partials and applies the epilogue.
+/* For K <= k_tile_cap(FP16) (256 on the 256x128 path), the NPU applies
+ * optional multiply/add and writes FP16 directly.  For larger K, the CPU
+ * accumulates FP32 partials in K order and applies the epilogue once.
  * For a fused operation, operand has the same shape and layout as C.
  */
 int rk_npu_rk3562_f16f16f16(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                            const uint16_t* A, const uint16_t* B, rk_npu_fuse_op op,
                            const uint16_t* operand, uint16_t* C);
 
-/* FP16 GEMM with FP32 channel bias and approximate tanh GELU. For K <= 4096
- * and finite values within the LUT carrier range, bias and GELU run in the DPU.
- * Other calls use an FP32 CPU epilogue. Returns compact FP16. */
+/* FP16 GEMM with FP32 channel bias and approximate tanh GELU. For
+ * K <= k_tile_cap(FP16) (256 on the 256x128 path) and finite values within
+ * the LUT carrier range, bias and GELU run in the DPU. Other calls use an
+ * FP32 CPU epilogue with one final rounding. Returns compact FP16. */
 int rk_npu_rk3562_f16_gelu(rk_npu_iommu_domain* domain, int M, int N, int K,
                          const uint16_t* A, const uint16_t* B, const float* bias, uint16_t* C);
 
