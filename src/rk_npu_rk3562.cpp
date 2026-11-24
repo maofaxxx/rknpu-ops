@@ -50,10 +50,10 @@ struct TileBuffers {
 enum class TilePrecision : uint32_t { INT8 = 0, FP16 = 2, BF16 = 3, TF32 = 5 };
 
 size_t reduction_tile(size_t k, TilePrecision precision) {
-    if (precision == TilePrecision::TF32) return Tf32TileK;
+    const bool tf32 = precision == TilePrecision::TF32;
     const size_t limit = precision == TilePrecision::INT8 ? MaxInt8TileK :
-                         precision == TilePrecision::FP16 ? MaxHalfTileK : TileK;
-    size_t size = TileK;
+                         tf32 ? MaxHalfTileK / 2 : MaxHalfTileK;
+    size_t size = tf32 ? Tf32TileK : TileK;
     while (size < k && size < limit) size *= 2;
     return size;
 }
@@ -385,7 +385,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
 
     const size_t tile_k = reduction_tile(K, precision);
     const size_t weight_tile_n = precision == TilePrecision::INT8 ? 16 : 8;
-    const size_t weight_tile_k = std::min(tile_k, TileK);
+    const size_t weight_tile_k = precision == TilePrecision::TF32 ? Tf32TileK : TileK;
     const size_t k_tiles = (size_t(K) + tile_k - 1) / tile_k;
     const size_t n_tiles = (size_t(N) + TileN - 1) / TileN;
     const size_t m_tiles = (size_t(M) + TileM - 1) / TileM;

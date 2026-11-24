@@ -521,9 +521,11 @@ int main(int argc, char** argv) {
     ok = bf16_case(domain, 1, 1, 1, 1) && ok;
     ok = bf16_case(domain, 16, 32, 32, 1) && ok;
     ok = bf16_case(domain, 17, 40, 33, 2) && ok;
+    ok = bf16_case(domain, 4, 33, 4096, 1) && ok;
     ok = tf32_case(domain, 1, 1, 1, 1) && ok;
     ok = tf32_case(domain, 16, 32, 16, 1) && ok;
     ok = tf32_case(domain, 17, 40, 33, 2) && ok;
+    ok = tf32_case(domain, 4, 33, 2048, 1) && ok;
     ok = quant_cases(domain) && ok;
     ok = ffn_case(domain) && ok;
     ok = moe_case(domain, false) && ok;
