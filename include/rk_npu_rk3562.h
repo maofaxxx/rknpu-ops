@@ -194,6 +194,30 @@ void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan);
  * packed-B handle that may be shared by several plans; run_device_b() consumes
  * a caller-owned NPU buffer already in the CNA-packed layout.  A packed-B
  * handle matches a plan when N, K and the reduction tile are equal. */
+/* Host layout for the GEMM run modes.  All strides are in elements and 0
+ * means compact.  transpose_a stores A as K x M; transpose_b stores B as
+ * N x K and is only valid for run_host_ex (packed/device B is already in the
+ * CNA layout).  b_broadcast shares one B across all batches. */
+typedef struct {
+    int batches;
+    int transpose_a;
+    int transpose_b;
+    int lda, ldb, ldc;
+    size_t a_batch_stride, b_batch_stride, c_batch_stride;
+    int b_broadcast;
+} rk_npu_rk3562_gemm_layout;
+
+int rk_npu_rk3562_gemm_run_host_ex(rk_npu_rk3562_gemm_plan* plan, int M,
+                                   const uint16_t* a, const uint16_t* b, float* c,
+                                   const rk_npu_rk3562_gemm_layout* layout);
+int rk_npu_rk3562_gemm_run_packed_ex(rk_npu_rk3562_gemm_plan* plan, int M,
+                                     const uint16_t* a,
+                                     const rk_npu_rk3562_packed_b* packed_b, float* c,
+                                     const rk_npu_rk3562_gemm_layout* layout);
+int rk_npu_rk3562_gemm_run_device_b_ex(rk_npu_rk3562_gemm_plan* plan, int M,
+                                       const uint16_t* a, const rk_npu_mem* b, float* c,
+                                       const rk_npu_rk3562_gemm_layout* layout);
+
 int rk_npu_rk3562_gemm_run_host(rk_npu_rk3562_gemm_plan* plan, int M,
                                 const uint16_t* a, const uint16_t* b, float* c);
 int rk_npu_rk3562_gemm_run_packed(rk_npu_rk3562_gemm_plan* plan, int M,

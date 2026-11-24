@@ -586,7 +586,10 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
              TilePrecision precision = std::is_same_v<Input, uint16_t> ? TilePrecision::FP16 : TilePrecision::INT8,
              rk_npu_fuse_op op = RK_NPU_FUSE_NONE, const uint16_t* operand = nullptr,
              TileBuffers* scratch = nullptr, bool transpose_b = false, const float* gelu_bias = nullptr,
-             const BSource* resident_b = nullptr, size_t k_tile_override = 0, size_t tile_m = TileM, size_t tile_n = TileN) {
+             const BSource* resident_b = nullptr, size_t k_tile_override = 0, size_t tile_m = TileM, size_t tile_n = TileN,
+             bool transpose_a = false, int lda = 0, int ldb = 0, int ldc = 0,
+             size_t a_batch_stride = 0, size_t b_batch_stride = 0, size_t c_batch_stride = 0,
+             bool b_broadcast = false) {
     if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 || !a || (!b && !resident_b) || !c)
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
@@ -594,6 +597,16 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
         uint64_t(K) * N > PTRDIFF_MAX / sizeof(*b) / batches ||
         uint64_t(M) * N > PTRDIFF_MAX / sizeof(*c) / batches)
         return RK_NPU_ERR_PARAM;
+    const int a_ld = lda > 0 ? lda : (transpose_a ? M : K);
+    const int b_ld = ldb > 0 ? ldb : (transpose_b ? K : N);
+    const int c_ld = ldc > 0 ? ldc : N;
+    if (a_ld < (transpose_a ? M : K) || b_ld < (transpose_b ? K : N) || c_ld < N)
+        return RK_NPU_ERR_PARAM;
+    const size_t a_bstride = a_batch_stride ? a_batch_stride :
+                             (transpose_a ? size_t(K) * a_ld : size_t(M) * a_ld);
+    const size_t b_bstride = b_batch_stride ? b_batch_stride :
+                             (transpose_b ? size_t(N) * b_ld : size_t(K) * b_ld);
+    const size_t c_bstride = c_batch_stride ? c_batch_stride : size_t(M) * c_ld;
 
     const size_t element_size = k_element_size(precision);
     const size_t tile_k_cap = k_tile_cap_for(tile_m, tile_n, precision);
@@ -646,7 +659,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
             const auto* output = reinterpret_cast<const TileOutput*>(
                 static_cast<const char*>(buffers.c.vaddr) + i * buffers.c_stride);
             for (size_t row = 0; row < rows; ++row) {
-                const size_t offset = (batch * M + m + row) * N + n;
+                const size_t offset = size_t(batch) * c_bstride + size_t(m + row) * c_ld + n;
                 for (size_t col = 0; col < cols; ++col) {
                     if constexpr (HalfOutput) {
                         c[offset + col] = output[half_surface_offset(row, col, tile_m)];
@@ -663,8 +676,8 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
     };
 
     for (size_t batch = 0; batch < size_t(batches); ++batch) {
-        const auto* batch_a = a + batch * M * K;
-        const auto* batch_b = b ? b + batch * K * N : nullptr;
+        const auto* batch_a = a + batch * a_bstride;
+        const auto* batch_b = b ? (b_broadcast ? b : b + batch * b_bstride) : nullptr;
         for (size_t m = 0; m < size_t(M); m += tile_m) {
             const size_t rows = std::min(tile_m, size_t(M) - m);
             for (size_t n = 0; n < size_t(N); n += tile_n) {
@@ -677,7 +690,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         auto* packed_operand = packed_a + tile_m * tile_k;
                         std::fill_n(packed_operand, tile_m * tile_n, Input{});
                         for (size_t row = 0; row < rows; ++row) {
-                            const auto* src = operand + (batch * M + m + row) * N + n;
+                            const auto* src = operand + size_t(batch) * c_bstride + size_t(m + row) * c_ld + n;
                             for (size_t col = 0; col < cols; ++col)
                                 packed_operand[half_surface_offset(row, col, tile_m)] = src[col];
                         }
@@ -691,8 +704,14 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         std::fill(channel_bias + cols, channel_bias + tile_n, 0.0f);
                     }
                     if (rows != tile_m || reduction != tile_k) std::fill_n(packed_a, tile_m * tile_k, Input{});
-                    for (size_t row = 0; row < rows; ++row)
-                        std::copy_n(batch_a + (m + row) * K + k, reduction, packed_a + row * tile_k);
+                    if (transpose_a) {
+                        for (size_t row = 0; row < rows; ++row)
+                            for (size_t z = 0; z < reduction; ++z)
+                                packed_a[row * tile_k + z] = batch_a[(k + z) * a_ld + m + row];
+                    } else {
+                        for (size_t row = 0; row < rows; ++row)
+                            std::copy_n(batch_a + (m + row) * a_ld + k, reduction, packed_a + row * tile_k);
+                    }
                     if (!resident_b) {
                         if (cols != tile_n || reduction != tile_k) std::fill_n(packed_b_slot, tile_n * tile_k, Input{});
                         for (size_t start = 0; start < reduction; start += weight_tile_k) {
@@ -701,10 +720,10 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                                 const size_t surface = col / weight_tile_n * tile_k + start;
                                 auto* dst = packed_b_slot + surface * weight_tile_n + col % weight_tile_n * weight_tile_k;
                                 if (transpose_b) {
-                                    std::copy_n(batch_b + (n + col) * K + k + start, span, dst);
+                                    std::copy_n(batch_b + (n + col) * b_ld + k + start, span, dst);
                                 } else {
-                                    const auto* src = batch_b + (k + start) * N + n + col;
-                                    for (size_t inner = 0; inner < span; ++inner) dst[inner] = src[inner * N];
+                                    const auto* src = batch_b + (k + start) * b_ld + n + col;
+                                    for (size_t inner = 0; inner < span; ++inner) dst[inner] = src[inner * b_ld];
                                 }
                             }
                         }
@@ -1027,23 +1046,36 @@ extern "C" int rk_npu_rk3562_gemm_plan_info(
     return RK_NPU_OK;
 }
 
+extern "C" int rk_npu_rk3562_gemm_run_host_ex(
+    rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a, const uint16_t* b,
+    float* c, const rk_npu_rk3562_gemm_layout* layout) {
+    if (!plan || !plan->impl || !a || !b || !c || !layout) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    if (!p->dynamic_b || M <= 0 || M > p->M || layout->batches <= 0)
+        return RK_NPU_ERR_PARAM;
+    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, layout->batches, a, b, c,
+        [](float value, size_t, size_t) { return value; },
+        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers,
+        layout->transpose_b != 0, nullptr, nullptr, p->tile_k, p->tile_m, p->tile_n,
+        layout->transpose_a != 0, layout->lda, layout->ldb, layout->ldc,
+        layout->a_batch_stride, layout->b_batch_stride, layout->c_batch_stride,
+        layout->b_broadcast != 0);
+}
+
 extern "C" int rk_npu_rk3562_gemm_run_host(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
     const uint16_t* b, float* c) {
-    if (!plan || !plan->impl || !a || !b || !c) return RK_NPU_ERR_PARAM;
-    auto* p = static_cast<PlanImpl*>(plan->impl);
-    if (!p->dynamic_b || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
-    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a, b, c,
-        [](float value, size_t, size_t) { return value; },
-        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, nullptr,
-        p->tile_k, p->tile_m, p->tile_n);
+    const rk_npu_rk3562_gemm_layout layout{1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    return rk_npu_rk3562_gemm_run_host_ex(plan, M, a, b, c, &layout);
 }
 
-extern "C" int rk_npu_rk3562_gemm_run_packed(
+extern "C" int rk_npu_rk3562_gemm_run_packed_ex(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
-    const rk_npu_rk3562_packed_b* packed_b, float* c) {
-    if (!plan || !plan->impl || !packed_b || !packed_b->impl || !a || !c)
+    const rk_npu_rk3562_packed_b* packed_b, float* c,
+    const rk_npu_rk3562_gemm_layout* layout) {
+    if (!plan || !plan->impl || !packed_b || !packed_b->impl || !a || !c || !layout)
         return RK_NPU_ERR_PARAM;
+    if (layout->transpose_b || layout->batches <= 0) return RK_NPU_ERR_PARAM;
     auto* p = static_cast<PlanImpl*>(plan->impl);
     const auto* pb = static_cast<const PackedBImpl*>(packed_b->impl);
     if (!pb->uploaded || pb->N != p->N || pb->K != p->K || pb->tile_k != p->tile_k ||
@@ -1053,28 +1085,47 @@ extern "C" int rk_npu_rk3562_gemm_run_packed(
     if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
     BSource src{pb->segments.data(), pb->segments.size(), pb->tiles_per_segment,
                 pb->tile_bytes, pb->k_tiles};
-    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a,
+    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, layout->batches, a,
         reinterpret_cast<const uint16_t*>(pb->segments[0].vaddr), c,
         [](float value, size_t, size_t) { return value; },
         TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &src,
-        p->tile_k, p->tile_m, p->tile_n);
+        p->tile_k, p->tile_m, p->tile_n,
+        layout->transpose_a != 0, layout->lda, 0, layout->ldc,
+        layout->a_batch_stride, 0, layout->c_batch_stride, false);
 }
 
-extern "C" int rk_npu_rk3562_gemm_run_device_b(
+extern "C" int rk_npu_rk3562_gemm_run_packed(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
-    const rk_npu_mem* b, float* c) {
-    if (!plan || !plan->impl || !a || !b || !c) return RK_NPU_ERR_PARAM;
+    const rk_npu_rk3562_packed_b* packed_b, float* c) {
+    const rk_npu_rk3562_gemm_layout layout{1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    return rk_npu_rk3562_gemm_run_packed_ex(plan, M, a, packed_b, c, &layout);
+}
+
+extern "C" int rk_npu_rk3562_gemm_run_device_b_ex(
+    rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a, const rk_npu_mem* b,
+    float* c, const rk_npu_rk3562_gemm_layout* layout) {
+    if (!plan || !plan->impl || !a || !b || !c || !layout) return RK_NPU_ERR_PARAM;
+    if (layout->transpose_b || layout->batches <= 0) return RK_NPU_ERR_PARAM;
     auto* p = static_cast<PlanImpl*>(plan->impl);
     if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
     const size_t tile_bytes = p->tile_n * p->tile_k * sizeof(uint16_t);
     const size_t total_tiles = p->n_tiles * p->k_tiles;
     if (b->size < total_tiles * tile_bytes) return RK_NPU_ERR_PARAM;
     BSource src{b, 1, total_tiles, tile_bytes, p->k_tiles};
-    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a,
+    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, layout->batches, a,
         reinterpret_cast<const uint16_t*>(b->vaddr), c,
         [](float value, size_t, size_t) { return value; },
         TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &src,
-        p->tile_k, p->tile_m, p->tile_n);
+        p->tile_k, p->tile_m, p->tile_n,
+        layout->transpose_a != 0, layout->lda, 0, layout->ldc,
+        layout->a_batch_stride, 0, layout->c_batch_stride, false);
+}
+
+extern "C" int rk_npu_rk3562_gemm_run_device_b(
+    rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
+    const rk_npu_mem* b, float* c) {
+    const rk_npu_rk3562_gemm_layout layout{1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    return rk_npu_rk3562_gemm_run_device_b_ex(plan, M, a, b, c, &layout);
 }
 
 extern "C" int rk_npu_rk3562_gemm_plan_pack_b(
