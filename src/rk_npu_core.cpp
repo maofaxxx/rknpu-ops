@@ -5,7 +5,9 @@
 #include "rk_npu_internal.h"
 
 #include <fcntl.h>
+#if !defined(__ANDROID__)
 #include <glob.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -97,7 +99,20 @@ void close_gem_handle(int fd, uint32_t handle) {
 
 extern "C" rk_npu_ctx* rk_npu_open(const char* dev) {
     if (dev) return open_rknpu_device(dev);
-
+#if defined(__ANDROID__)
+    static const char* candidates[] = {
+        "/dev/dri/renderD129", "/dev/dri/renderD128",
+        "/dev/dri/renderD130", "/dev/dri/renderD131"
+    };
+    int error = ENODEV;
+    for (const char* path : candidates) {
+        rk_npu_ctx* ctx = open_rknpu_device(path);
+        if (ctx) return ctx;
+        if (errno != ENODEV) error = errno;
+    }
+    errno = error;
+    return nullptr;
+#else
     glob_t nodes{};
     const int rc = ::glob("/dev/dri/renderD*", 0, nullptr, &nodes);
     if (rc != 0) {
@@ -115,6 +130,7 @@ extern "C" rk_npu_ctx* rk_npu_open(const char* dev) {
     ::globfree(&nodes);
     if (!ctx) errno = error;
     return ctx;
+#endif
 }
 
 extern "C" void rk_npu_close(rk_npu_ctx* ctx) {
