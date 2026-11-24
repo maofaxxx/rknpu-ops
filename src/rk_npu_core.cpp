@@ -476,10 +476,10 @@ int DomainDataBuffer::release(rk_npu_ctx* ctx) {
 namespace rknpu2_matmul_open::detail {
 
 int do_submit(int fd, uint64_t task_obj_addr, int num_tasks,
-              uint32_t iommu_domain_id, uint32_t timeout_ms) {
+              uint32_t iommu_domain_id, uint32_t timeout_ms, bool pingpong) {
     if (iommu_domain_id >= RK_NPU_IOMMU_DOMAIN_COUNT) return RK_NPU_ERR_PARAM;
     rknpu_submit s; std::memset(&s, 0, sizeof(s));
-    s.flags       = RKNPU_JOB_PC | RKNPU_JOB_PINGPONG;
+    s.flags       = RKNPU_JOB_PC | (pingpong ? RKNPU_JOB_PINGPONG : 0);
     s.timeout     = timeout_ms;
     s.task_number = (uint32_t)num_tasks;
     s.task_obj_addr = task_obj_addr;

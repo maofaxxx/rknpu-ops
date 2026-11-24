@@ -252,9 +252,9 @@ struct DomainDataBuffer {
     int release(rk_npu_ctx* ctx);
 };
 
-/* reset + blocking PC-chain ping-pong submit; timeout in ms. */
+/* reset + blocking PC-chain submit; timeout in ms. */
 int do_submit(int fd, uint64_t task_obj_addr, int num_tasks,
-              uint32_t iommu_domain_id, uint32_t timeout_ms = 6000);
+              uint32_t iommu_domain_id, uint32_t timeout_ms = 6000, bool pingpong = true);
 
 /* Explicit physical-core submit.  Ranges are contiguous task-array intervals
  * in increasing selected-core order.  Supported masks are 1/2/4, 3 and 7;

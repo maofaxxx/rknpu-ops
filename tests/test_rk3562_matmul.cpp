@@ -21,7 +21,7 @@ bool fp16_cases(rk_npu_iommu_domain* domain, int M, int K, int N, int batches) {
     for (size_t i = 0; i < a.size(); ++i) a[i] = float_to_half(float(int(i * 17 % 31) - 15) / 8);
     for (size_t i = 0; i < b.size(); ++i) b[i] = float_to_half(float(int(i * 13 % 23) - 11) / 8);
     for (size_t i = 0; i < operand.size(); ++i) operand[i] = float_to_half(float(int(i % 9) - 4) / 8);
-    for (int n = 0; n < N; ++n) bias[n] = float(n % 7 - 3) / 8;
+    for (int n = 0; n < N; ++n) bias[n] = float(n % 7 - 3) * 0.1234567f;
 
     for (int batch = 0; batch < batches; ++batch)
         for (int m = 0; m < M; ++m)
@@ -513,6 +513,7 @@ int main(int argc, char** argv) {
     ok = fp16_cases(domain, 1, 1, 1, 1) && ok;
     ok = fp16_cases(domain, 4, 32, 32, 1) && ok;
     ok = fp16_cases(domain, 17, 31, 40, 2) && ok;
+    ok = fp16_cases(domain, 33, 31, 177, 1) && ok;
     ok = fp16_cases(domain, 17, 33, 40, 2) && ok;
     ok = fp16_cases(domain, 4, 4095, 33, 1) && ok;
     ok = fp16_cases(domain, 4, 4097, 33, 1) && ok;

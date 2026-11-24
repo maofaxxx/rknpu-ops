@@ -7,6 +7,7 @@
 #include "rk_npu_cpu_kernels.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -26,6 +27,9 @@ constexpr size_t ChainSlots = 16;
 constexpr size_t TileOutputBytes = TileM * TileN * sizeof(float);
 constexpr size_t MaxHalfTileK = 4096;
 constexpr size_t MaxInt8TileK = 8192;
+constexpr size_t GeluLoadStride = 1120;
+constexpr size_t GeluBiasBytes = TileN * sizeof(float);
+constexpr float GeluScale = 8192.0f;
 constexpr size_t FusionOperandBytes = TileM * TileN * sizeof(uint16_t);
 constexpr uint16_t InputAddressReg = 0x1088;
 constexpr uint16_t OutputAddressReg = 0x4018;
@@ -39,6 +43,7 @@ struct TileBuffers {
     size_t weight_word = 0;
     size_t command_stride = 0;
     size_t body_words = 0;
+    bool gelu = false;
 
     ~TileBuffers() {
         for (auto* buffer : {&task, &commands, &c, &b, &a}) {
@@ -61,8 +66,10 @@ size_t reduction_tile(size_t k, TilePrecision precision) {
 int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecision precision,
                  size_t tile_k, bool resident, bool half_output = false,
                  rk_npu_fuse_op op = RK_NPU_FUSE_NONE, size_t slots = ChainSlots,
-                 bool standalone_add = false) {
+                 bool standalone_add = false, bool gelu = false) {
     const bool fused = op != RK_NPU_FUSE_NONE;
+    const bool rdma_active = fused || gelu;
+    buffers.gelu = gelu;
     const bool floating = precision != TilePrecision::INT8;
     const bool tf32 = precision == TilePrecision::TF32;
     const size_t element_bytes = tf32 ? sizeof(float) : floating ? sizeof(uint16_t) : sizeof(int8_t);
@@ -76,7 +83,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
     const uint32_t line_grains = 512 / k_blocks;
     const uint32_t mode = static_cast<uint32_t>(precision);
     buffers.a_stride = standalone_add ? 2 * FusionOperandBytes :
-                       fused ? weight_offset + weight_bytes : operand_offset;
+                       fused ? weight_offset + weight_bytes : operand_offset + (gelu ? GeluBiasBytes : 0);
     buffers.b_stride = resident || fused ? 0 : weight_bytes;
     for (auto* buffer : {&buffers.a, &buffers.b, &buffers.c, &buffers.task}) {
         if ((resident || fused) && buffer == &buffers.b) continue;
@@ -157,7 +164,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x1001, 0x402c, 0x0000001f),
         E(0x1001, 0x4030, floating ? 0x001f0001 : 0x001f0003),
         E(0x1001, 0x4034, 0x000f0000),
-        E(0x1001, 0x4038, floating ? 0x00000053 : 0x00020040),
+        E(0x1001, 0x4038, gelu ? 0x00100092 : floating ? 0x00000053 : 0x00020040),
         E(0x1001, 0x403c, 0x00000000),
         E(0x1001, 0x4040, 0x00000000),
         E(0x1001, 0x4044, 0x00000000),
@@ -167,14 +174,14 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x1001, 0x4054, floating ? 0x00000000 : 0x80000000),
         E(0x1001, 0x4058, 0x80000000),
         E(0x1001, 0x405c, 0x7fffffff),
-        E(0x1001, 0x4060, 0x00000013),
-        E(0x1001, 0x4064, 0x00000000),
-        E(0x1001, 0x4068, 0x00000000),
+        E(0x1001, 0x4060, gelu ? 0x00020000 : 0x00000013),
+        E(0x1001, 0x4064, gelu ? 0x80000000 : 0),
+        E(0x1001, 0x4068, gelu ? 0x6c000000 : 0),
         E(0x1001, 0x406c, 0x80000000),
         E(0x1001, 0x4070, 0x7fffffff),
         E(0x1001, 0x4074, 0x80000000),
         E(0x1001, 0x4078, 0x7fffffff),
-        E(0x1001, 0x407c, op == RK_NPU_FUSE_ADD ? 0x0002c0c0 : op == RK_NPU_FUSE_MUL ? 0x01004194 : 0x010041c1),
+        E(0x1001, 0x407c, gelu ? 0x01004140 : op == RK_NPU_FUSE_ADD ? 0x0002c0c0 : op == RK_NPU_FUSE_MUL ? 0x01004194 : 0x010041c1),
         E(0x1001, 0x4080, 0x00000000),
         E(0x1001, 0x4084, 0x00000001),
         E(0x1001, 0x4088, 0x80000000),
@@ -196,16 +203,16 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x1001, 0x40cc, 0x00000000),
         E(0x1001, 0x4100, 0x00000000),
         E(0x1001, 0x4104, 0x00000000),
-        E(0x1001, 0x4108, 0x00000000),
-        E(0x1001, 0x410c, 0x00000000),
-        E(0x1001, 0x4110, 0x00000000),
+        E(0x1001, 0x4108, gelu ? 0x160 : 0),
+        E(0x1001, 0x410c, gelu ? 0x50500 : 0),
+        E(0x1001, 0x4110, gelu ? uint32_t(-16384) : 0),
         E(0x1001, 0x4114, 0x00000000),
         E(0x1001, 0x4118, 0x00000000),
-        E(0x1001, 0x411c, 0x00000000),
+        E(0x1001, 0x411c, gelu ? 16384 : 0),
         E(0x1001, 0x4120, 0x00000000),
         E(0x1001, 0x4124, 0x00000000),
-        E(0x1001, 0x4128, 0x00000000),
-        E(0x1001, 0x412c, 0x00000000),
+        E(0x1001, 0x4128, gelu ? 0x40000000 : 0),
+        E(0x1001, 0x412c, gelu ? 0x1a0 : 0),
     };
     // In flying mode the GEMM accumulator supplies the first operand directly.
     // ERDMA only reads the FP16 operand, in blocks of eight output channels.
@@ -214,14 +221,14 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x2001, 0x5010, TileM - 1),
         E(0x2001, 0x5014, TileN - 1),
         E(0x2001, 0x5018, 0),
-        E(0x2001, 0x501c, 0),
+        E(0x2001, 0x501c, gelu ? 2 : 0),
         E(0x2001, 0x5020, 0),
         E(0x2001, 0x5028, 0),
         E(0x2001, 0x502c, 0),
-        E(0x2001, 0x5034, 0x40000008),
-        E(0x2001, 0x5038, uint32_t(buffers.a.dma_addr + operand_offset)),
-        E(0x2001, 0x5040, 0x10),
-        E(0x2001, 0x5044, standalone_add ? 0x00017849 : 0x00017858),
+        E(0x2001, 0x5034, gelu ? 1 : 0x40000008),
+        E(0x2001, 0x5038, gelu ? 0 : uint32_t(buffers.a.dma_addr + operand_offset)),
+        E(0x2001, 0x5040, gelu ? 0 : 0x10),
+        E(0x2001, 0x5044, gelu ? 0x00017850 : standalone_add ? 0x00017849 : 0x00017858),
         E(0x2001, 0x5048, 0),
         E(0x2001, 0x504c, 0),
         E(0x2001, 0x5064, 0),
@@ -229,7 +236,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x2001, 0x5078, 0),
         E(0x2001, 0x507c, 0),
     };
-    const uint32_t enable = standalone_add ? 0x18 : fused ? 0x1d : 0xd;
+    const uint32_t enable = standalone_add ? 0x18 : rdma_active ? 0x1d : 0xd;
     const uint64_t tail[] = {
         E(0x0401, 0x8028, 0x0000000c),
         E(0x0401, 0x802c, 0xffffffff),
@@ -244,17 +251,17 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
     auto* next_word = commands;
     for (uint64_t word : gemm) {
         if (standalone_add && (word >> 48) != 0x1001) continue;
-        if (fused && uint16_t(word) == 0x100c) *next_word++ = E(0x2001, 0x5004, 0xe);
+        if (rdma_active && uint16_t(word) == 0x100c) *next_word++ = E(0x2001, 0x5004, 0xe);
         *next_word++ = word;
         if (standalone_add && uint16_t(word) == 0x4004) *next_word++ = E(0x2001, 0x5004, 0xe);
     }
-    if (fused) next_word = std::copy(std::begin(rdma), std::end(rdma), next_word);
+    if (rdma_active) next_word = std::copy(std::begin(rdma), std::end(rdma), next_word);
     next_word = std::copy(std::begin(tail), std::end(tail), next_word);
     const size_t word_count = size_t(next_word - commands);
     const size_t stride = (word_count + 1) & ~size_t(1);
     static_assert(sizeof(commands) <= BufferBytes);
-    static_assert(ChainSlots * sizeof(rknpu_task) <= BufferBytes);
-    const int result = rk_npu_mem_alloc(domain, slots * stride * sizeof(uint64_t),
+    static_assert((ChainSlots + 1) * sizeof(rknpu_task) <= BufferBytes);
+    const int result = rk_npu_mem_alloc(domain, (slots * stride + (gelu ? GeluLoadStride : 0)) * sizeof(uint64_t),
                                        RK_NPU_MEM_DATA_DEFAULT, &buffers.commands);
     if (result != RK_NPU_OK) return result;
     buffers.command_stride = stride;
@@ -269,8 +276,9 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
     buffers.weight_word = word_index(WeightAddressReg);
     auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
     auto* tasks = static_cast<rknpu_task*>(buffers.task.vaddr);
+    const size_t prefix = gelu ? GeluLoadStride : 0;
     for (size_t i = 0; i < slots; ++i) {
-        auto* slot = words + i * stride;
+        auto* slot = words + prefix + i * stride;
         std::copy_n(commands, stride, slot);
         const uint64_t input_dma = buffers.a.dma_addr + i * buffers.a_stride;
         if (standalone_add) {
@@ -282,14 +290,132 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         }
         if (fused) slot[word_index(0x5038)] = E(0x2001, 0x5038, uint32_t(input_dma + operand_offset));
         slot[output_word] = E(0x1001, OutputAddressReg, uint32_t(buffers.c.dma_addr + i * TileOutputBytes));
-        auto& task = tasks[i];
+        if (gelu) slot[word_index(0x5020)] = E(0x2001, 0x5020, uint32_t(input_dma + operand_offset));
+        auto& task = tasks[i + size_t(gelu)];
         task = {};
-        task.regcmd_addr = buffers.commands.dma_addr + i * stride * sizeof(uint64_t);
+        task.regcmd_addr = buffers.commands.dma_addr + (prefix + i * stride) * sizeof(uint64_t);
         task.regcfg_amount = buffers.body_words;
         task.int_mask = 0x300;  // DPU completion
         task.int_clear = 0x1ffff;
         task.enable_mask = enable;
-        if (fused) task.op_idx = standalone_add ? 2 : 3;
+        if (rdma_active) task.op_idx = standalone_add ? 2 : gelu ? 1 : 3;
+    }
+
+    if (gelu) {
+        // Select the LUT port in a separate DPU/RDMA task. Its 16-byte copy
+        // occupies the first output slot, which the following GEMM overwrites.
+        const uint64_t loader[] = {
+            E(0x1001, 0x4004, 0x0000000e),
+            E(0x2001, 0x5004, 0x0000000e),
+            E(0x1001, 0x400c, 0x000001e5),
+            E(0x1001, 0x4010, 0x00000000),
+            E(0x1001, 0x4014, 0x00000000),
+            E(0x1001, 0x4018, 0x00000000),
+            E(0x1001, 0x401c, 0x00000001),
+            E(0x1001, 0x4020, 0x00000000),
+            E(0x1001, 0x4024, 0x00000000),
+            E(0x1001, 0x4028, 0x00000000),
+            E(0x1001, 0x402c, 0x0000000f),
+            E(0x1001, 0x4030, 0x000f0003),
+            E(0x1001, 0x4034, 0x00000000),
+            E(0x1001, 0x4038, 0x00000053),
+            E(0x1001, 0x403c, 0x00000000),
+            E(0x1001, 0x4040, 0x00000000),
+            E(0x1001, 0x4044, 0x00000000),
+            E(0x1001, 0x4048, 0x80000000),
+            E(0x1001, 0x404c, 0x7fffffff),
+            E(0x1001, 0x4050, 0x00000002),
+            E(0x1001, 0x4054, 0x00000000),
+            E(0x1001, 0x4058, 0x80000000),
+            E(0x1001, 0x405c, 0x7fffffff),
+            E(0x1001, 0x4060, 0x00000013),
+            E(0x1001, 0x4064, 0x00000000),
+            E(0x1001, 0x4068, 0x00000000),
+            E(0x1001, 0x406c, 0x80000000),
+            E(0x1001, 0x4070, 0x7fffffff),
+            E(0x1001, 0x4074, 0x80000000),
+            E(0x1001, 0x4078, 0x7fffffff),
+            E(0x1001, 0x407c, 0x010041c1),
+            E(0x1001, 0x4080, 0x00000000),
+            E(0x1001, 0x4084, 0x00000001),
+            E(0x1001, 0x4088, 0x80000000),
+            E(0x1001, 0x408c, 0x7fffffff),
+            E(0x1001, 0x4090, 0x00000000),
+            E(0x1001, 0x4094, 0x00000000),
+            E(0x1001, 0x4098, 0x00000000),
+            E(0x1001, 0x409c, 0x00000000),
+            E(0x1001, 0x40a0, 0x00000000),
+            E(0x1001, 0x40a4, 0x80000000),
+            E(0x1001, 0x40a8, 0x7fffffff),
+            E(0x1001, 0x40ac, 0x00000000),
+            E(0x1001, 0x40b0, 0x00010001),
+            E(0x1001, 0x40b4, 0x00000000),
+            E(0x1001, 0x40b8, 0x00000001),
+            E(0x1001, 0x40bc, 0x00000000),
+            E(0x1001, 0x40c0, 0x00000002),
+            E(0x1001, 0x40c8, 0x00000000),
+            E(0x1001, 0x40cc, 0x00000000),
+            E(0x1001, 0x4100, 0x00000000),
+            E(0x1001, 0x4104, 0x00000000),
+            E(0x1001, 0x4108, 0x00000001),
+            E(0x1001, 0x410c, 0x00000000),
+            E(0x1001, 0x4110, 0x00000000),
+            E(0x1001, 0x4114, 0x00000000),
+            E(0x1001, 0x4118, 0x00000000),
+            E(0x1001, 0x411c, 0x00000000),
+            E(0x1001, 0x4120, 0x00000000),
+            E(0x1001, 0x4124, 0x00000000),
+            E(0x1001, 0x4128, 0x00000000),
+            E(0x1001, 0x412c, 0x00000000),
+            E(0x2001, 0x500c, 0x00000000),
+            E(0x2001, 0x5010, 0x00000000),
+            E(0x2001, 0x5014, 0x0000000f),
+            E(0x2001, 0x5018, 0x00000000),
+            E(0x2001, 0x501c, 0x00000000),
+            E(0x2001, 0x5020, 0x00000000),
+            E(0x2001, 0x5028, 0x00000000),
+            E(0x2001, 0x502c, 0x00000000),
+            E(0x2001, 0x5034, 0x00000001),
+            E(0x2001, 0x5038, 0x00000000),
+            E(0x2001, 0x5040, 0x00000000),
+            E(0x2001, 0x5044, 0x00007809),
+            E(0x2001, 0x5048, 0x00000000),
+            E(0x2001, 0x504c, 0x00000000),
+            E(0x2001, 0x5064, 0x00000000),
+            E(0x2001, 0x506c, 0x00000000),
+            E(0x2001, 0x5078, 0x00000000),
+            E(0x2001, 0x507c, 0x00000000),
+            E(0x0401, 0x8028, 0x0000000c),
+            E(0x0401, 0x802c, 0xffffffff),
+        };
+        std::copy(std::begin(loader), std::end(loader), words);
+        for (size_t i = 0; i < std::size(loader); ++i) {
+            if (uint16_t(words[i]) == 0x4018) words[i] = E(0x1001, 0x4018, uint32_t(buffers.c.dma_addr));
+            if (uint16_t(words[i]) == 0x5018) words[i] = E(0x2001, 0x5018, uint32_t(buffers.a.dma_addr));
+        }
+        static const auto table = [] {
+            std::array<uint64_t, 2 * 514> result{};
+            auto it = result.begin();
+            for (int bank = 0; bank < 2; ++bank) {
+                *it++ = E(0x1001, 0x4100, uint32_t(2 | bank) << 16);
+                for (int index = 0; index <= 512; ++index) {
+                    const double x = double(index + (bank ? 0 : -512)) / 128.0;
+                    const double y = 0.5 * x * (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+                    const int code = std::clamp(int(std::round(y * GeluScale)), -32768, 32767);
+                    *it++ = E(0x1001, 0x4104, uint32_t(code));
+                }
+            }
+            return result;
+        }();
+        auto* tail = std::copy(table.begin(), table.end(), words + std::size(loader));
+        tail[0] = E(T_PC_REG, R_PC_BASE_ADDRESS, uint32_t(tasks[1].regcmd_addr));
+        tail[1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, (buffers.body_words + 1) / 2 + 1);
+        tail[2] = E(T_VERSION, 0, 0);
+        tail[3] = E(T_PC, R_OPERATION_ENABLE, 0x18);
+        tasks[0] = tasks[1];
+        tasks[0].regcmd_addr = buffers.commands.dma_addr;
+        tasks[0].regcfg_amount = uint32_t(tail - words);
+        tasks[0].enable_mask = 0x18;
     }
     return RK_NPU_OK;
 }
@@ -303,11 +429,12 @@ int sync_prefix(rk_npu_ctx* ctx, const rk_npu_mem& memory, size_t bytes, rk_npu_
 int submit_chain(TileBuffers& buffers, size_t count) {
     const size_t stride = buffers.command_stride;
     const size_t body_words = buffers.body_words;
-    auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+    const size_t prefix = buffers.gelu ? GeluLoadStride : 0;
+    auto* words = static_cast<uint64_t*>(buffers.commands.vaddr) + prefix;
     for (size_t i = 0; i < count; ++i) {
         auto* tail = words + i * stride + body_words;
         const bool has_next = i + 1 < count;
-        const auto next = uint32_t(buffers.commands.dma_addr + (i + 1) * stride * sizeof(uint64_t));
+        const auto next = uint32_t(buffers.commands.dma_addr + (prefix + (i + 1) * stride) * sizeof(uint64_t));
         tail[0] = has_next ? E(T_PC_REG, R_PC_BASE_ADDRESS, next) : E(T_NOP, 0, 0);
         tail[1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, has_next ? (body_words + 1) / 2 + 1 : 0);
     }
@@ -317,9 +444,9 @@ int submit_chain(TileBuffers& buffers, size_t count) {
         rc = sync_prefix(buffers.ctx, buffers.b, count * buffers.b_stride, RK_NPU_SYNC_TO_DEVICE);
         if (rc != RK_NPU_OK) return rc;
     }
-    rc = sync_prefix(buffers.ctx, buffers.commands, count * stride * sizeof(uint64_t), RK_NPU_SYNC_TO_DEVICE);
+    rc = sync_prefix(buffers.ctx, buffers.commands, (prefix + count * stride) * sizeof(uint64_t), RK_NPU_SYNC_TO_DEVICE);
     if (rc != RK_NPU_OK) return rc;
-    rc = rknpu2_matmul_open::detail::do_submit(buffers.ctx->fd, buffers.task.obj_addr, int(count), 0);
+    rc = rknpu2_matmul_open::detail::do_submit(buffers.ctx->fd, buffers.task.obj_addr, int(count) + int(buffers.gelu), 0, 6000, !buffers.gelu);
     if (rc != RK_NPU_OK) return rc;
     return sync_prefix(buffers.ctx, buffers.c, count * TileOutputBytes, RK_NPU_SYNC_FROM_DEVICE);
 }
@@ -382,7 +509,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
              const Input* a, const Input* b, Output* c, Epilogue epilogue,
              TilePrecision precision = std::is_same_v<Input, uint16_t> ? TilePrecision::FP16 : TilePrecision::INT8,
              rk_npu_fuse_op op = RK_NPU_FUSE_NONE, const uint16_t* operand = nullptr,
-             TileBuffers* scratch = nullptr, bool transpose_b = false) {
+             TileBuffers* scratch = nullptr, bool transpose_b = false, const float* gelu_bias = nullptr) {
     if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 || !a || !b || !c)
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
@@ -404,7 +531,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
     const size_t slots = scratch ? ChainSlots : std::min(ChainSlots,
         std::min(per_matrix, ChainSlots) * std::min(k_tiles, ChainSlots) * std::min(size_t(batches), ChainSlots));
     if (!buffers.commands.handle) {
-        const int prepared = prepare_tile(domain, buffers, precision, tile_k, false, HalfOutput, op, slots);
+        const int prepared = prepare_tile(domain, buffers, precision, tile_k, false, HalfOutput, op, slots, false, gelu_bias != nullptr);
         if (prepared != RK_NPU_OK) return prepared;
     }
 
@@ -461,6 +588,11 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         packed_b = packed_operand + TileM * TileN;
                     } else {
                         packed_b = reinterpret_cast<Input*>(static_cast<char*>(buffers.b.vaddr) + count * buffers.b_stride);
+                    }
+                    if (gelu_bias) {
+                        auto* channel_bias = reinterpret_cast<float*>(packed_a + TileM * tile_k);
+                        std::copy_n(gelu_bias + n, cols, channel_bias);
+                        std::fill(channel_bias + cols, channel_bias + TileN, 0.0f);
                     }
                     if (rows != TileM || reduction != tile_k) std::fill_n(packed_a, TileM * tile_k, Input{});
                     for (size_t row = 0; row < rows; ++row)
@@ -564,6 +696,32 @@ extern "C" int rk_npu_rk3562_f16_gelu(
     rk_npu_iommu_domain* domain, int M, int N, int K,
     const uint16_t* a, const uint16_t* b, const float* bias, uint16_t* c) {
     if (!bias) return RK_NPU_ERR_PARAM;
+    if (domain && domain->ctx && domain->id == 0 && a && b && c &&
+        M > 0 && N > 0 && K > 0 && K <= int(MaxHalfTileK) &&
+        uint64_t(M) * K <= PTRDIFF_MAX / sizeof(*a) && uint64_t(N) * K <= PTRDIFF_MAX / sizeof(*b)) {
+        // The LUT input is scaled by 4096 before indexing. Preserve the CPU
+        // epilogue for exceptional values or sums outside the integer carrier.
+        const auto max_half = [](const uint16_t* values, size_t count) {
+            uint16_t max_bits = 0;
+            for (size_t i = 0; i < count; ++i)
+                max_bits = std::max(max_bits, uint16_t(values[i] & 0x7fff));
+            return max_bits >= 0x7c00 ? std::numeric_limits<float>::infinity() :
+                rknpu2_matmul_open::bits::half_to_float(max_bits);
+        };
+        float max_bias = 0;
+        for (int col = 0; col < N; ++col) {
+            if (!std::isfinite(bias[col])) {
+                max_bias = std::numeric_limits<float>::infinity();
+                break;
+            }
+            max_bias = std::max(max_bias, std::abs(bias[col]));
+        }
+        if (double(max_half(a, size_t(M) * K)) * max_half(b, size_t(N) * K) * K + max_bias < 262144.0)
+            return run_gemm<uint16_t, float>(domain, M, N, K, 1, a, b, c,
+                [](float value, size_t, size_t) {
+                    return rknpu2_matmul_open::bits::float_to_half(value / GeluScale);
+                }, TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, nullptr, false, bias);
+    }
     return run_gemm<uint16_t, float>(domain, M, N, K, 1, a, b, c,
         [bias](float value, size_t, size_t col) {
             const float x = value + bias[col];

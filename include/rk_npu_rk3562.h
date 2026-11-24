@@ -50,7 +50,9 @@ int rk_npu_rk3562_f16f16f16(rk_npu_iommu_domain* domain, int M, int N, int K, in
                            const uint16_t* A, const uint16_t* B, rk_npu_fuse_op op,
                            const uint16_t* operand, uint16_t* C);
 
-/* FP16 GEMM, followed by per-column FP32 bias and tanh GELU on the CPU. */
+/* FP16 GEMM with FP32 channel bias and approximate tanh GELU. For K <= 4096
+ * and finite values within the LUT carrier range, bias and GELU run in the DPU.
+ * Other calls use an FP32 CPU epilogue. Returns compact FP16. */
 int rk_npu_rk3562_f16_gelu(rk_npu_iommu_domain* domain, int M, int N, int K,
                          const uint16_t* A, const uint16_t* B, const float* bias, uint16_t* C);
 
