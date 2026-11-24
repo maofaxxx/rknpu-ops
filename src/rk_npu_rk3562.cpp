@@ -60,7 +60,8 @@ size_t reduction_tile(size_t k, TilePrecision precision) {
 
 int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecision precision,
                  size_t tile_k, bool resident, bool half_output = false,
-                 rk_npu_fuse_op op = RK_NPU_FUSE_NONE, size_t slots = ChainSlots) {
+                 rk_npu_fuse_op op = RK_NPU_FUSE_NONE, size_t slots = ChainSlots,
+                 bool standalone_add = false) {
     const bool fused = op != RK_NPU_FUSE_NONE;
     const bool floating = precision != TilePrecision::INT8;
     const bool tf32 = precision == TilePrecision::TF32;
@@ -74,7 +75,8 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
                                 k_blocks >= 32 ? 6 : 7;
     const uint32_t line_grains = 512 / k_blocks;
     const uint32_t mode = static_cast<uint32_t>(precision);
-    buffers.a_stride = fused ? weight_offset + weight_bytes : operand_offset;
+    buffers.a_stride = standalone_add ? 2 * FusionOperandBytes :
+                       fused ? weight_offset + weight_bytes : operand_offset;
     buffers.b_stride = resident || fused ? 0 : weight_bytes;
     for (auto* buffer : {&buffers.a, &buffers.b, &buffers.c, &buffers.task}) {
         if ((resident || fused) && buffer == &buffers.b) continue;
@@ -144,7 +146,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x0801, 0x3020, 0x0000001f),
         E(0x0801, 0x3024, 0x00000000),
         // DPU output and elementwise configuration.
-        E(0x1001, 0x400c, 0x000001e4),
+        E(0x1001, 0x400c, standalone_add ? 0x000001e5 : 0x000001e4),
         E(0x1001, 0x4010, half_output ? 0x40000002 : tf32 ? 0xb4000005 : floating ? 0xa0000000 | mode : 0x80000000),
         E(0x1001, 0x4014, 0x00000000),
         E(0x1001, OutputAddressReg, uint32_t(buffers.c.dma_addr)),
@@ -189,7 +191,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x1001, 0x40b4, 0x00000000),
         E(0x1001, 0x40b8, half_output ? 0x10 : floating ? 2 : 4),
         E(0x1001, 0x40bc, 0x00000000),
-        E(0x1001, 0x40c0, half_output ? 0x00040102 : 0x04440102),
+        E(0x1001, 0x40c0, standalone_add ? 2 : half_output ? 0x00040102 : 0x04440102),
         E(0x1001, 0x40c8, 0x00000000),
         E(0x1001, 0x40cc, 0x00000000),
         E(0x1001, 0x4100, 0x00000000),
@@ -219,7 +221,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x2001, 0x5034, 0x40000008),
         E(0x2001, 0x5038, uint32_t(buffers.a.dma_addr + operand_offset)),
         E(0x2001, 0x5040, 0x10),
-        E(0x2001, 0x5044, 0x00017858),
+        E(0x2001, 0x5044, standalone_add ? 0x00017849 : 0x00017858),
         E(0x2001, 0x5048, 0),
         E(0x2001, 0x504c, 0),
         E(0x2001, 0x5064, 0),
@@ -227,7 +229,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x2001, 0x5078, 0),
         E(0x2001, 0x507c, 0),
     };
-    const uint32_t enable = fused ? 0x1d : 0xd;
+    const uint32_t enable = standalone_add ? 0x18 : fused ? 0x1d : 0xd;
     const uint64_t tail[] = {
         E(0x0401, 0x8028, 0x0000000c),
         E(0x0401, 0x802c, 0xffffffff),
@@ -241,8 +243,10 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
     uint64_t commands[std::size(gemm) + std::size(rdma) + std::size(tail) + 2]{};
     auto* next_word = commands;
     for (uint64_t word : gemm) {
+        if (standalone_add && (word >> 48) != 0x1001) continue;
         if (fused && uint16_t(word) == 0x100c) *next_word++ = E(0x2001, 0x5004, 0xe);
         *next_word++ = word;
+        if (standalone_add && uint16_t(word) == 0x4004) *next_word++ = E(0x2001, 0x5004, 0xe);
     }
     if (fused) next_word = std::copy(std::begin(rdma), std::end(rdma), next_word);
     next_word = std::copy(std::begin(tail), std::end(tail), next_word);
@@ -260,7 +264,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         return size_t(std::find_if(commands, next_word,
             [reg](uint64_t word) { return uint16_t(word) == reg; }) - commands);
     };
-    const size_t input_word = word_index(InputAddressReg);
+    const size_t input_word = word_index(standalone_add ? 0x5018 : InputAddressReg);
     const size_t output_word = word_index(OutputAddressReg);
     buffers.weight_word = word_index(WeightAddressReg);
     auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
@@ -269,9 +273,13 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         auto* slot = words + i * stride;
         std::copy_n(commands, stride, slot);
         const uint64_t input_dma = buffers.a.dma_addr + i * buffers.a_stride;
-        slot[input_word] = E(0x0201, InputAddressReg, uint32_t(input_dma));
-        slot[buffers.weight_word] = E(0x0201, WeightAddressReg,
-            uint32_t(fused ? input_dma + weight_offset : weight_dma + i * buffers.b_stride));
+        if (standalone_add) {
+            slot[input_word] = E(0x2001, 0x5018, uint32_t(input_dma));
+        } else {
+            slot[input_word] = E(0x0201, InputAddressReg, uint32_t(input_dma));
+            slot[buffers.weight_word] = E(0x0201, WeightAddressReg,
+                uint32_t(fused ? input_dma + weight_offset : weight_dma + i * buffers.b_stride));
+        }
         if (fused) slot[word_index(0x5038)] = E(0x2001, 0x5038, uint32_t(input_dma + operand_offset));
         slot[output_word] = E(0x1001, OutputAddressReg, uint32_t(buffers.c.dma_addr + i * TileOutputBytes));
         auto& task = tasks[i];
@@ -281,7 +289,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         task.int_mask = 0x300;  // DPU completion
         task.int_clear = 0x1ffff;
         task.enable_mask = enable;
-        if (fused) task.op_idx = 3;
+        if (fused) task.op_idx = standalone_add ? 2 : 3;
     }
     return RK_NPU_OK;
 }
@@ -374,7 +382,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
              const Input* a, const Input* b, Output* c, Epilogue epilogue,
              TilePrecision precision = std::is_same_v<Input, uint16_t> ? TilePrecision::FP16 : TilePrecision::INT8,
              rk_npu_fuse_op op = RK_NPU_FUSE_NONE, const uint16_t* operand = nullptr,
-             TileBuffers* scratch = nullptr) {
+             TileBuffers* scratch = nullptr, bool transpose_b = false) {
     if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 || !a || !b || !c)
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
@@ -463,8 +471,12 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         for (size_t col = 0; col < cols; ++col) {
                             const size_t surface = col / weight_tile_n * tile_k + start;
                             auto* dst = packed_b + surface * weight_tile_n + col % weight_tile_n * weight_tile_k;
-                            const auto* src = batch_b + (k + start) * N + n + col;
-                            for (size_t inner = 0; inner < span; ++inner) dst[inner] = src[inner * N];
+                            if (transpose_b) {
+                                std::copy_n(batch_b + (n + col) * K + k + start, span, dst);
+                            } else {
+                                const auto* src = batch_b + (k + start) * N + n + col;
+                                for (size_t inner = 0; inner < span; ++inner) dst[inner] = src[inner * N];
+                            }
                         }
                     }
                     queued[count++] = {batch, m, n, k};
@@ -920,6 +932,53 @@ uint64_t PackedKv::dma_address(int head, size_t n, size_t k) const {
 bool PackedKv::matches(rk_npu_iommu_domain* domain, int head, int n, int k) const {
     return domain == domain_ && head >= 0 && head < heads_ && n > 0 && k > 0 &&
            (key_ ? n <= capacity_ && k == channels_ : k <= capacity_ && n == channels_);
+}
+
+int gram_fp16(rk_npu_iommu_domain* domain, int rows, int columns, const uint16_t* a, float* c) {
+    return run_gemm<uint16_t, float>(domain, rows, rows, columns, 1, a, a, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+        RK_NPU_FUSE_NONE, nullptr, nullptr, true);
+}
+
+int add_fp16(rk_npu_iommu_domain* domain, size_t elements, const uint16_t* a,
+             const uint16_t* b, uint16_t* c) {
+    if (!domain || !domain->ctx || !elements || !a || !b || !c) return RK_NPU_ERR_PARAM;
+    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
+    constexpr size_t tile_elements = TileM * TileN;
+    const size_t tiles = (elements + tile_elements - 1) / tile_elements;
+    const size_t slots = std::min(ChainSlots, tiles);
+    TileBuffers buffers{domain->ctx};
+    int rc = prepare_tile(domain, buffers, TilePrecision::FP16, TileK, false,
+                          true, RK_NPU_FUSE_ADD, slots, true);
+    if (rc != RK_NPU_OK) return rc;
+    for (size_t first = 0; first < tiles; first += slots) {
+        const size_t count = std::min(slots, tiles - first);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t offset = (first + i) * tile_elements;
+            const size_t active = std::min(elements - offset, tile_elements);
+            auto* input = static_cast<uint16_t*>(buffers.a.vaddr) + i * tile_elements * 2;
+            if (active != tile_elements) std::fill_n(input, tile_elements * 2, uint16_t(0));
+            for (size_t j = 0; j < active; j += HalfSurfaceChannels) {
+                const size_t native = half_surface_offset(j / TileN, j % TileN);
+                const size_t span = std::min(active - j, HalfSurfaceChannels);
+                std::copy_n(a + offset + j, span, input + native);
+                std::copy_n(b + offset + j, span, input + tile_elements + native);
+            }
+        }
+        rc = submit_chain(buffers, count);
+        if (rc != RK_NPU_OK) return rc;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t offset = (first + i) * tile_elements;
+            const size_t active = std::min(elements - offset, tile_elements);
+            const auto* out = reinterpret_cast<const uint16_t*>(
+                static_cast<const char*>(buffers.c.vaddr) + i * TileOutputBytes);
+            for (size_t j = 0; j < active; j += HalfSurfaceChannels) {
+                const size_t native = half_surface_offset(j / TileN, j % TileN);
+                std::copy_n(out + native, std::min(active - j, HalfSurfaceChannels), c + offset + j);
+            }
+        }
+    }
+    return RK_NPU_OK;
 }
 
 struct Tf32GemmWorkspace::Impl {

@@ -5,6 +5,10 @@
 
 namespace rknpu2_matmul_open::rk3562 {
 
+int gram_fp16(rk_npu_iommu_domain* domain, int rows, int columns, const uint16_t* a, float* c);
+int add_fp16(rk_npu_iommu_domain* domain, size_t elements, const uint16_t* a,
+             const uint16_t* b, uint16_t* c);
+
 // Scratch for a series of TF32 GEMMs in a single serialized GDN call.
 class Tf32GemmWorkspace {
 public:

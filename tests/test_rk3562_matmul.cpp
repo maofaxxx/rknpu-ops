@@ -335,8 +335,7 @@ bool flatquant_case(rk_npu_iommu_domain* domain, bool use_transform) {
     return true;
 }
 
-bool rms_case(rk_npu_iommu_domain* domain, int M) {
-    constexpr int D = 4096;
+bool rms_case(rk_npu_iommu_domain* domain, int M, int D = 4096) {
     constexpr float eps = 1e-5f;
     std::vector<uint16_t> x(M*D), residual(x.size()), sum(x.size()), out(x.size()), gamma(D);
     for (size_t i = 0; i < x.size(); ++i) {
@@ -534,6 +533,7 @@ int main(int argc, char** argv) {
     ok = flatquant_case(domain, true) && ok;
     ok = rms_case(domain, 1) && ok;
     ok = rms_case(domain, 128) && ok;
+    ok = rms_case(domain, 17, 2051) && ok;
     ok = attention_case(domain, 2, 2, -1, false) && ok;
     ok = attention_case(domain, 4, 2, 8, true) && ok;
     ok = attention_case(domain, 2, 1, -1, true) && ok;

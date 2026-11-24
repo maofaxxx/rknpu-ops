@@ -123,8 +123,9 @@ int rk_npu_rk3562_flatquant_f16(rk_npu_iommu_domain* domain, int M, int N, int K
                                const uint16_t* A, const int8_t* B, const float* weight_scale,
                                const rk_npu_w4a4_transform* transform, uint16_t* C);
 
-/* Compact M x D FP16. CPU adds and rounds residual; NPU computes squared
- * sums; CPU normalizes and applies gamma[D]. Buffers must not overlap.
+/* Compact M x D FP16. NPU computes squared sums and adds the residual for
+ * larger calls. CPU handles small residual adds and applies normalization
+ * and gamma[D]. Buffers must not overlap.
  */
 int rk_npu_rk3562_add_rmsnorm_f16(rk_npu_iommu_domain* domain, int M, int D, float eps,
                                  const uint16_t* input, const uint16_t* residual,

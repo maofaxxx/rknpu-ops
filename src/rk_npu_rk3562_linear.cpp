@@ -1,4 +1,5 @@
 #include "rk_npu_rk3562.h"
+#include "rk_npu_rk3562_gemm.h"
 #include "rk_npu_half_bits.h"
 
 #include <algorithm>
@@ -124,22 +125,24 @@ extern "C" int rk_npu_rk3562_add_rmsnorm_f16(
     constexpr int RowBlock = 16;
     if (!std::all_of(gamma, gamma + D, finite_half)) return RK_NPU_ERR_PARAM;
     const size_t count = size_t(M)*D;
-    for (size_t i = 0; i < count; ++i) {
-        const float value = half_to_float(x[i]) + half_to_float(residual[i]);
-        sum[i] = float_to_half(value);
-        if (!finite_half(sum[i])) return RK_NPU_ERR_PARAM;
+    // Smaller calls do not amortize the packing and DMA submission.
+    constexpr size_t DeviceAddThreshold = 32 * 1024;
+    if (count >= DeviceAddThreshold) {
+        const int added = rknpu2_matmul_open::rk3562::add_fp16(domain, count, x, residual, sum);
+        if (added != RK_NPU_OK) return added;
+        if (!std::all_of(sum, sum + count, finite_half)) return RK_NPU_ERR_PARAM;
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            sum[i] = float_to_half(half_to_float(x[i]) + half_to_float(residual[i]));
+            if (!finite_half(sum[i])) return RK_NPU_ERR_PARAM;
+        }
     }
 
-    std::vector<uint16_t> transposed(size_t(std::min(M, RowBlock))*D);
     float products[RowBlock*RowBlock];
     for (size_t start = 0; start < size_t(M); start += RowBlock) {
         const int rows = int(std::min(size_t(RowBlock), size_t(M) - start));
         const uint16_t* block = sum + start*D;
-        for (int d = 0; d < D; ++d)
-            for (int row = 0; row < rows; ++row)
-                transposed[size_t(d)*rows+row] = block[size_t(row)*D+d];
-        const int result = rk_npu_rk3562_f16f16f32(domain, rows, rows, D, 1,
-            block, transposed.data(), products);
+        const int result = rknpu2_matmul_open::rk3562::gram_fp16(domain, rows, D, block, products);
         if (result != RK_NPU_OK) return result;
         for (int row = 0; row < rows; ++row) {
             const float inverse = 1.0f / std::sqrt(products[row*rows+row] / D + eps);
