@@ -97,6 +97,24 @@ int rk_npu_rk3562_attention_f16(rk_npu_iommu_domain* domain, int query_heads, in
                                const uint16_t* K, const uint16_t* V, float scale,
                                int causal_offset, const uint8_t* mask, float* output);
 
+/* FP16 GEMM plan for repeated calls with a fixed weight.  The plan keeps the
+ * CNA command templates, A/C buffers and a CNA-packed copy of B resident, so
+ * run() only packs the activation and patches addresses.  B is K x N FP16
+ * row-major; C is M x N FP32.  M passed to run() must not exceed the M given
+ * to create().  Packed B must fit one 512 KiB DMA buffer, otherwise create()
+ * returns NULL and the caller should use the one-shot entry point.  RK3562
+ * has one NPU core, so the plan is single-core and not thread-safe; serialize
+ * run() calls per plan.
+ */
+typedef struct rk_npu_rk3562_gemm_plan rk_npu_rk3562_gemm_plan;
+rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create(
+    rk_npu_iommu_domain* domain, int M, int N, int K);
+int rk_npu_rk3562_gemm_plan_pack_b(rk_npu_rk3562_gemm_plan* plan,
+                                   const uint16_t* b);
+int rk_npu_rk3562_gemm_plan_run(rk_npu_rk3562_gemm_plan* plan, int M,
+                                const uint16_t* a, float* c);
+void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan);
+
 typedef struct {
     int weight_bits; /* 4 or 8 */
     const int8_t* gate_up; /* [hidden,2*intermediate], gate columns precede up */
