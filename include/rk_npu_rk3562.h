@@ -109,14 +109,33 @@ int rk_npu_rk3562_attention_f16(rk_npu_iommu_domain* domain, int query_heads, in
 typedef struct rk_npu_rk3562_packed_b rk_npu_rk3562_packed_b;
 rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create(
     rk_npu_iommu_domain* domain, int N, int K);
+rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_ex(
+    rk_npu_iommu_domain* domain, int N, int K, int k_tile);
 int rk_npu_rk3562_packed_b_upload(rk_npu_rk3562_packed_b* packed_b,
                                   const uint16_t* b);
 const rk_npu_mem* rk_npu_rk3562_packed_b_mem(const rk_npu_rk3562_packed_b* packed_b);
 void rk_npu_rk3562_packed_b_free(rk_npu_rk3562_packed_b* packed_b);
 
+/* K policy for FP16 on the 256x128 path.  k_tile=0 selects the largest
+ * reduction tile allowed by the 192 KiB A+B budget (256 for FP16; the
+ * one-shot entry points apply the full table: INT8 512, FP16/BF16 256,
+ * TF32 128).  k_tile>0 is explicit and must be 32-aligned for FP16 and
+ * at most the cap.  k_tile=-1 requests full K in one slice, allowed only
+ * when align_up(K, 32) fits the cap.  split_k>0 selects an explicit slice
+ * count and is mutually exclusive with k_tile.  RK3562 has one NPU core,
+ * so core_mask must be 0 or 1; the field exists for API parity. */
+typedef struct {
+    int M, N, K;
+    int k_tile;
+    int split_k;
+    uint32_t core_mask;
+} rk_npu_rk3562_gemm_config;
+
 typedef struct rk_npu_rk3562_gemm_plan rk_npu_rk3562_gemm_plan;
 rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create(
     rk_npu_iommu_domain* domain, int M, int N, int K);
+rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
+    rk_npu_iommu_domain* domain, const rk_npu_rk3562_gemm_config* config);
 int rk_npu_rk3562_gemm_plan_pack_b(rk_npu_rk3562_gemm_plan* plan,
                                    const uint16_t* b);
 int rk_npu_rk3562_gemm_plan_run(rk_npu_rk3562_gemm_plan* plan, int M,
