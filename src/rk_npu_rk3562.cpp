@@ -766,6 +766,8 @@ struct PlanImpl {
     TileBuffers buffers;
     rk_npu_rk3562_packed_b* owned_b = nullptr;
     bool dynamic_b = true;
+    int op = 0;
+    int gelu = 0;
 
     explicit PlanImpl(rk_npu_iommu_domain* d) : domain(d), buffers{d->ctx} {}
     ~PlanImpl() {
@@ -968,12 +970,30 @@ extern "C" int rk_npu_rk3562_packed_b_info_get(
     return RK_NPU_OK;
 }
 
+struct FusionEpilogue {
+    int op = 0;
+    bool gelu = false;
+    const uint16_t* operand = nullptr;
+    const float* bias = nullptr;
+
+    float operator()(float value, size_t index, size_t col) const {
+        if (op == RK_NPU_FUSE_MUL) value *= rknpu2_matmul_open::bits::half_to_float(operand[index]);
+        else if (op == RK_NPU_FUSE_ADD) value += rknpu2_matmul_open::bits::half_to_float(operand[index]);
+        if (gelu) {
+            const float x = value + bias[col];
+            value = 0.5f * x * (1.0f + std::tanh(0.7978845608f * x * (1.0f + 0.044715f * x * x)));
+        }
+        return value;
+    }
+};
+
 rk_npu_rk3562_gemm_plan* plan_create_impl(
     rk_npu_iommu_domain* domain, int M, int N, int K, size_t tile_k,
-    size_t tile_m, size_t tile_n, bool dynamic_b) {
+    size_t tile_m, size_t tile_n, bool dynamic_b, int op, int gelu) {
     if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || tile_k == 0) return nullptr;
     if (tile_m < 16 || tile_m > 256 || tile_m % 16 != 0) return nullptr;
     if (tile_n < 8 || tile_n > 256 || tile_n % 8 != 0) return nullptr;
+    if (op < 0 || op > 2 || gelu < 0 || gelu > 1) return nullptr;
     auto* p = new (std::nothrow) PlanImpl(domain);
     if (!p) return nullptr;
     p->M = M; p->N = N; p->K = K;
@@ -981,6 +1001,8 @@ rk_npu_rk3562_gemm_plan* plan_create_impl(
     p->tile_m = tile_m;
     p->tile_n = tile_n;
     p->dynamic_b = dynamic_b;
+    p->op = op;
+    p->gelu = gelu;
     p->k_tiles = (size_t(K) + tile_k - 1) / tile_k;
     p->n_tiles = (size_t(N) + tile_n - 1) / tile_n;
     p->m_tiles = (size_t(M) + tile_m - 1) / tile_m;
@@ -1010,7 +1032,7 @@ extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create(
     rk_npu_iommu_domain* domain, int M, int N, int K) {
     const size_t tile_k = resolve_k_tile(K, 0, 0, TilePrecision::FP16, TileM, TileN);
     if (!tile_k) return nullptr;
-    return plan_create_impl(domain, M, N, K, tile_k, TileM, TileN, true);
+    return plan_create_impl(domain, M, N, K, tile_k, TileM, TileN, true, 0, 0);
 }
 
 extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
@@ -1025,7 +1047,7 @@ extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
                                          TilePrecision::FP16, tile_m, tile_n);
     if (!tile_k) return nullptr;
     return plan_create_impl(domain, cfg->M, cfg->N, cfg->K, tile_k, tile_m, tile_n,
-                            cfg->dynamic_b != 0);
+                            cfg->dynamic_b != 0, cfg->op, cfg->gelu);
 }
 
 extern "C" int rk_npu_rk3562_gemm_plan_info(
@@ -1043,36 +1065,62 @@ extern "C" int rk_npu_rk3562_gemm_plan_info(
     info->n_tiles = p->n_tiles;
     info->slots = p->slots;
     info->dynamic_b = p->dynamic_b ? 1 : 0;
+    info->op = p->op;
+    info->gelu = p->gelu;
     return RK_NPU_OK;
+}
+
+template <typename Epilogue>
+int run_plan_gemm(PlanImpl* p, int M, int batches, const uint16_t* a, const uint16_t* b,
+                  float* c, bool transpose_b, int ldb, bool b_broadcast,
+                  size_t b_batch_stride, const BSource* resident_b,
+                  const rk_npu_rk3562_gemm_layout* layout, Epilogue epi) {
+    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, batches, a, b, c, epi,
+        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers,
+        transpose_b, nullptr, resident_b, p->tile_k, p->tile_m, p->tile_n,
+        layout->transpose_a != 0, layout->lda, ldb, layout->ldc,
+        layout->a_batch_stride, b_batch_stride, layout->c_batch_stride, b_broadcast);
 }
 
 extern "C" int rk_npu_rk3562_gemm_run_host_ex(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a, const uint16_t* b,
-    float* c, const rk_npu_rk3562_gemm_layout* layout) {
+    float* c, const rk_npu_rk3562_gemm_layout* layout,
+    const rk_npu_rk3562_gemm_fusion* fusion) {
     if (!plan || !plan->impl || !a || !b || !c || !layout) return RK_NPU_ERR_PARAM;
     auto* p = static_cast<PlanImpl*>(plan->impl);
     if (!p->dynamic_b || M <= 0 || M > p->M || layout->batches <= 0)
         return RK_NPU_ERR_PARAM;
-    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, layout->batches, a, b, c,
-        [](float value, size_t, size_t) { return value; },
-        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers,
-        layout->transpose_b != 0, nullptr, nullptr, p->tile_k, p->tile_m, p->tile_n,
-        layout->transpose_a != 0, layout->lda, layout->ldb, layout->ldc,
-        layout->a_batch_stride, layout->b_batch_stride, layout->c_batch_stride,
-        layout->b_broadcast != 0);
+    if (p->op == 0 && p->gelu == 0) {
+        return run_plan_gemm(p, M, layout->batches, a, b, c,
+                             layout->transpose_b != 0, layout->ldb,
+                             layout->b_broadcast != 0, layout->b_batch_stride,
+                             nullptr, layout,
+                             [](float value, size_t, size_t) { return value; });
+    }
+    if ((p->op != 0 && (!fusion || !fusion->operand)) ||
+        (p->gelu && (!fusion || !fusion->gelu_bias)))
+        return RK_NPU_ERR_PARAM;
+    FusionEpilogue epi{p->op, p->gelu != 0,
+                       fusion ? fusion->operand : nullptr,
+                       fusion ? fusion->gelu_bias : nullptr};
+    return run_plan_gemm(p, M, layout->batches, a, b, c,
+                         layout->transpose_b != 0, layout->ldb,
+                         layout->b_broadcast != 0, layout->b_batch_stride,
+                         nullptr, layout, epi);
 }
 
 extern "C" int rk_npu_rk3562_gemm_run_host(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
     const uint16_t* b, float* c) {
     const rk_npu_rk3562_gemm_layout layout{1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    return rk_npu_rk3562_gemm_run_host_ex(plan, M, a, b, c, &layout);
+    return rk_npu_rk3562_gemm_run_host_ex(plan, M, a, b, c, &layout, nullptr);
 }
 
 extern "C" int rk_npu_rk3562_gemm_run_packed_ex(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
     const rk_npu_rk3562_packed_b* packed_b, float* c,
-    const rk_npu_rk3562_gemm_layout* layout) {
+    const rk_npu_rk3562_gemm_layout* layout,
+    const rk_npu_rk3562_gemm_fusion* fusion) {
     if (!plan || !plan->impl || !packed_b || !packed_b->impl || !a || !c || !layout)
         return RK_NPU_ERR_PARAM;
     if (layout->transpose_b || layout->batches <= 0) return RK_NPU_ERR_PARAM;
@@ -1085,25 +1133,34 @@ extern "C" int rk_npu_rk3562_gemm_run_packed_ex(
     if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
     BSource src{pb->segments.data(), pb->segments.size(), pb->tiles_per_segment,
                 pb->tile_bytes, pb->k_tiles};
-    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, layout->batches, a,
-        reinterpret_cast<const uint16_t*>(pb->segments[0].vaddr), c,
-        [](float value, size_t, size_t) { return value; },
-        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &src,
-        p->tile_k, p->tile_m, p->tile_n,
-        layout->transpose_a != 0, layout->lda, 0, layout->ldc,
-        layout->a_batch_stride, 0, layout->c_batch_stride, false);
+    if (p->op == 0 && p->gelu == 0) {
+        return run_plan_gemm(p, M, layout->batches, a,
+                             reinterpret_cast<const uint16_t*>(pb->segments[0].vaddr), c,
+                             false, 0, false, 0, &src, layout,
+                             [](float value, size_t, size_t) { return value; });
+    }
+    if ((p->op != 0 && (!fusion || !fusion->operand)) ||
+        (p->gelu && (!fusion || !fusion->gelu_bias)))
+        return RK_NPU_ERR_PARAM;
+    FusionEpilogue epi{p->op, p->gelu != 0,
+                       fusion ? fusion->operand : nullptr,
+                       fusion ? fusion->gelu_bias : nullptr};
+    return run_plan_gemm(p, M, layout->batches, a,
+                         reinterpret_cast<const uint16_t*>(pb->segments[0].vaddr), c,
+                         false, 0, false, 0, &src, layout, epi);
 }
 
 extern "C" int rk_npu_rk3562_gemm_run_packed(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
     const rk_npu_rk3562_packed_b* packed_b, float* c) {
     const rk_npu_rk3562_gemm_layout layout{1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    return rk_npu_rk3562_gemm_run_packed_ex(plan, M, a, packed_b, c, &layout);
+    return rk_npu_rk3562_gemm_run_packed_ex(plan, M, a, packed_b, c, &layout, nullptr);
 }
 
 extern "C" int rk_npu_rk3562_gemm_run_device_b_ex(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a, const rk_npu_mem* b,
-    float* c, const rk_npu_rk3562_gemm_layout* layout) {
+    float* c, const rk_npu_rk3562_gemm_layout* layout,
+    const rk_npu_rk3562_gemm_fusion* fusion) {
     if (!plan || !plan->impl || !a || !b || !c || !layout) return RK_NPU_ERR_PARAM;
     if (layout->transpose_b || layout->batches <= 0) return RK_NPU_ERR_PARAM;
     auto* p = static_cast<PlanImpl*>(plan->impl);
@@ -1112,20 +1169,28 @@ extern "C" int rk_npu_rk3562_gemm_run_device_b_ex(
     const size_t total_tiles = p->n_tiles * p->k_tiles;
     if (b->size < total_tiles * tile_bytes) return RK_NPU_ERR_PARAM;
     BSource src{b, 1, total_tiles, tile_bytes, p->k_tiles};
-    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, layout->batches, a,
-        reinterpret_cast<const uint16_t*>(b->vaddr), c,
-        [](float value, size_t, size_t) { return value; },
-        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &src,
-        p->tile_k, p->tile_m, p->tile_n,
-        layout->transpose_a != 0, layout->lda, 0, layout->ldc,
-        layout->a_batch_stride, 0, layout->c_batch_stride, false);
+    if (p->op == 0 && p->gelu == 0) {
+        return run_plan_gemm(p, M, layout->batches, a,
+                             reinterpret_cast<const uint16_t*>(b->vaddr), c,
+                             false, 0, false, 0, &src, layout,
+                             [](float value, size_t, size_t) { return value; });
+    }
+    if ((p->op != 0 && (!fusion || !fusion->operand)) ||
+        (p->gelu && (!fusion || !fusion->gelu_bias)))
+        return RK_NPU_ERR_PARAM;
+    FusionEpilogue epi{p->op, p->gelu != 0,
+                       fusion ? fusion->operand : nullptr,
+                       fusion ? fusion->gelu_bias : nullptr};
+    return run_plan_gemm(p, M, layout->batches, a,
+                         reinterpret_cast<const uint16_t*>(b->vaddr), c,
+                         false, 0, false, 0, &src, layout, epi);
 }
 
 extern "C" int rk_npu_rk3562_gemm_run_device_b(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
     const rk_npu_mem* b, float* c) {
     const rk_npu_rk3562_gemm_layout layout{1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    return rk_npu_rk3562_gemm_run_device_b_ex(plan, M, a, b, c, &layout);
+    return rk_npu_rk3562_gemm_run_device_b_ex(plan, M, a, b, c, &layout, nullptr);
 }
 
 extern "C" int rk_npu_rk3562_gemm_plan_pack_b(

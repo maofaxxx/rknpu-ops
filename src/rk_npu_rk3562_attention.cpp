@@ -344,6 +344,13 @@ int cache_length(const Cache* cache) {
 }
 
 template <typename Cache>
+int cache_capacity(const Cache* cache) {
+    if (!cache) return RK_NPU_ERR_PARAM;
+    std::lock_guard<std::mutex> lock(cache->mutex);
+    return cache->capacity;
+}
+
+template <typename Cache>
 int cache_truncate(Cache* cache, int length) {
     if (!cache) return RK_NPU_ERR_PARAM;
     std::lock_guard<std::mutex> lock(cache->mutex);
@@ -471,6 +478,18 @@ extern "C" int rk_npu_rk3562_kv_cache_length(const rk_npu_rk3562_kv_cache* cache
     return cache_length(cache);
 }
 
+extern "C" int rk_npu_rk3562_kv_cache_capacity(const rk_npu_rk3562_kv_cache* cache) {
+    return cache_capacity(cache);
+}
+
+extern "C" int rk_npu_rk3562_kv_cache_reserve(rk_npu_rk3562_kv_cache* cache, int capacity) {
+    if (!cache || capacity < 0 || capacity > cache->capacity) return RK_NPU_ERR_PARAM;
+    std::lock_guard<std::mutex> lock(cache->mutex);
+    if (cache->poisoned) return RK_NPU_ERR_IOCTL;
+    if (capacity <= cache->allocated) return RK_NPU_OK;
+    return reserve_cache(*cache, capacity, cache->length);
+}
+
 extern "C" int rk_npu_rk3562_attention_cached_f16(
     rk_npu_rk3562_kv_cache* cache, int query_heads, int queries, const uint16_t* q,
     float scale, int causal_offset, const uint8_t* mask, float* output) try {
@@ -482,6 +501,16 @@ extern "C" int rk_npu_rk3562_attention_cached_f16(
                      scale, causal_offset, mask, output, &cache->key, &cache->value, 0, &cache->scratch);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_kv_cache_append_run(
+    rk_npu_rk3562_kv_cache* cache, int query_heads, int queries, const uint16_t* q,
+    int tokens, const uint16_t* k, const uint16_t* v, float scale, int causal_offset,
+    const uint8_t* mask, float* output) {
+    const int rc = rk_npu_rk3562_kv_cache_append(cache, tokens, k, v);
+    if (rc != RK_NPU_OK) return rc;
+    return rk_npu_rk3562_attention_cached_f16(cache, query_heads, queries, q, scale,
+                                              causal_offset, mask, output);
 }
 
 extern "C" rk_npu_rk3562_mla_cache* rk_npu_rk3562_mla_cache_create(
@@ -519,6 +548,16 @@ extern "C" int rk_npu_rk3562_mla_cache_truncate(rk_npu_rk3562_mla_cache* cache, 
 extern "C" int rk_npu_rk3562_mla_cache_length(const rk_npu_rk3562_mla_cache* cache) {
     return cache_length(cache);
 }
+extern "C" int rk_npu_rk3562_mla_cache_capacity(const rk_npu_rk3562_mla_cache* cache) {
+    return cache_capacity(cache);
+}
+extern "C" int rk_npu_rk3562_mla_cache_reserve(rk_npu_rk3562_mla_cache* cache, int capacity) {
+    if (!cache || capacity < 0 || capacity > cache->capacity) return RK_NPU_ERR_PARAM;
+    std::lock_guard<std::mutex> lock(cache->mutex);
+    if (cache->poisoned) return RK_NPU_ERR_IOCTL;
+    if (capacity <= cache->allocated) return RK_NPU_OK;
+    return reserve_cache(*cache, capacity, cache->length);
+}
 extern "C" int rk_npu_rk3562_mla_cached_f16(
     rk_npu_rk3562_mla_cache* cache, int queries, const uint16_t* q, const float* gate,
     int causal_offset, const uint8_t* mask, float* output) try {
@@ -550,4 +589,13 @@ extern "C" int rk_npu_rk3562_mla_cached_f16(
     return RK_NPU_OK;
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_mla_cache_append_run(
+    rk_npu_rk3562_mla_cache* cache, int queries, const uint16_t* q, int tokens,
+    const uint16_t* latent, const uint16_t* rope_key, const float* gate,
+    int causal_offset, const uint8_t* mask, float* output) {
+    const int rc = rk_npu_rk3562_mla_cache_append(cache, tokens, latent, rope_key);
+    if (rc != RK_NPU_OK) return rc;
+    return rk_npu_rk3562_mla_cached_f16(cache, queries, q, gate, causal_offset, mask, output);
 }

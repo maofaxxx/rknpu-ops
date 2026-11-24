@@ -167,13 +167,21 @@ typedef struct {
     int dynamic_b;   /* 1 = allocate B staging for run_host; 0 = packed/device only */
     int tile_m;      /* 0 = 256 */
     int tile_n;      /* 0 = 128 */
+    int op;          /* 0 = none, 1 = MUL, 2 = ADD (rk_npu_fuse_op) */
+    int gelu;        /* 1 = FP32 bias + tanh GELU after accumulation */
 } rk_npu_rk3562_gemm_config;
+
+typedef struct {
+    const uint16_t* operand;  /* same layout as C for MUL/ADD */
+    const float* gelu_bias;   /* N columns for GELU */
+} rk_npu_rk3562_gemm_fusion;
 
 typedef struct {
     int M, N, K;
     int tile_m, tile_n;
     size_t tile_k, k_tiles, m_tiles, n_tiles, slots;
     int dynamic_b;
+    int op, gelu;
 } rk_npu_rk3562_gemm_info;
 
 typedef struct rk_npu_rk3562_gemm_plan rk_npu_rk3562_gemm_plan;
@@ -209,14 +217,17 @@ typedef struct {
 
 int rk_npu_rk3562_gemm_run_host_ex(rk_npu_rk3562_gemm_plan* plan, int M,
                                    const uint16_t* a, const uint16_t* b, float* c,
-                                   const rk_npu_rk3562_gemm_layout* layout);
+                                   const rk_npu_rk3562_gemm_layout* layout,
+                                   const rk_npu_rk3562_gemm_fusion* fusion);
 int rk_npu_rk3562_gemm_run_packed_ex(rk_npu_rk3562_gemm_plan* plan, int M,
                                      const uint16_t* a,
                                      const rk_npu_rk3562_packed_b* packed_b, float* c,
-                                     const rk_npu_rk3562_gemm_layout* layout);
+                                     const rk_npu_rk3562_gemm_layout* layout,
+                                     const rk_npu_rk3562_gemm_fusion* fusion);
 int rk_npu_rk3562_gemm_run_device_b_ex(rk_npu_rk3562_gemm_plan* plan, int M,
                                        const uint16_t* a, const rk_npu_mem* b, float* c,
-                                       const rk_npu_rk3562_gemm_layout* layout);
+                                       const rk_npu_rk3562_gemm_layout* layout,
+                                       const rk_npu_rk3562_gemm_fusion* fusion);
 
 int rk_npu_rk3562_gemm_run_host(rk_npu_rk3562_gemm_plan* plan, int M,
                                 const uint16_t* a, const uint16_t* b, float* c);
@@ -312,8 +323,14 @@ int rk_npu_rk3562_kv_cache_append(rk_npu_rk3562_kv_cache* cache, int tokens,
                                  const uint16_t* K, const uint16_t* V);
 int rk_npu_rk3562_kv_cache_truncate(rk_npu_rk3562_kv_cache* cache, int length);
 int rk_npu_rk3562_kv_cache_length(const rk_npu_rk3562_kv_cache* cache);
+int rk_npu_rk3562_kv_cache_capacity(const rk_npu_rk3562_kv_cache* cache);
+int rk_npu_rk3562_kv_cache_reserve(rk_npu_rk3562_kv_cache* cache, int capacity);
 int rk_npu_rk3562_attention_cached_f16(rk_npu_rk3562_kv_cache* cache, int query_heads,
                                       int queries, const uint16_t* Q, float scale,
+                                      int causal_offset, const uint8_t* mask, float* output);
+int rk_npu_rk3562_kv_cache_append_run(rk_npu_rk3562_kv_cache* cache, int query_heads,
+                                      int queries, const uint16_t* Q, int tokens,
+                                      const uint16_t* K, const uint16_t* V, float scale,
                                       int causal_offset, const uint8_t* mask, float* output);
 
 typedef struct rk_npu_rk3562_mla_cache rk_npu_rk3562_mla_cache;
@@ -329,9 +346,16 @@ int rk_npu_rk3562_mla_cache_append(rk_npu_rk3562_mla_cache* cache, int tokens,
                                   const uint16_t* latent, const uint16_t* rope_key);
 int rk_npu_rk3562_mla_cache_truncate(rk_npu_rk3562_mla_cache* cache, int length);
 int rk_npu_rk3562_mla_cache_length(const rk_npu_rk3562_mla_cache* cache);
+int rk_npu_rk3562_mla_cache_capacity(const rk_npu_rk3562_mla_cache* cache);
+int rk_npu_rk3562_mla_cache_reserve(rk_npu_rk3562_mla_cache* cache, int capacity);
 int rk_npu_rk3562_mla_cached_f16(rk_npu_rk3562_mla_cache* cache, int queries,
                                 const uint16_t* Q, const float* gate, int causal_offset,
                                 const uint8_t* mask, float* output);
+int rk_npu_rk3562_mla_cache_append_run(rk_npu_rk3562_mla_cache* cache, int queries,
+                                       const uint16_t* Q, int tokens,
+                                       const uint16_t* latent, const uint16_t* rope_key,
+                                       const float* gate, int causal_offset,
+                                       const uint8_t* mask, float* output);
 
 typedef struct {
     int tokens, key_heads, value_heads, key_dim, value_dim;
