@@ -688,6 +688,12 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         words[count * buffers.command_stride + buffers.weight_word] =
                             E(0x0201, WeightAddressReg, uint32_t(resident_b->dma_addr + b_off));
                     }
+                    if (!resident_b && !operand) {
+                        auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+                        words[count * buffers.command_stride + buffers.weight_word] =
+                            E(0x0201, WeightAddressReg,
+                              uint32_t(buffers.b.dma_addr + count * buffers.b_stride));
+                    }
                     queued[count++] = {batch, m, n, k};
                     if (count == slots) {
                         const int rc = flush();
