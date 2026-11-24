@@ -121,12 +121,28 @@ int rk_npu_rk3562_attention_f16(rk_npu_iommu_domain* domain, int query_heads, in
  * single-core and not thread-safe; serialize run() calls per plan.
  */
 typedef struct rk_npu_rk3562_packed_b rk_npu_rk3562_packed_b;
+typedef struct {
+    int N, K;
+    int tile_m;      /* 0 = 256, used for the K cap */
+    int tile_n;      /* 0 = 128 */
+    int k_tile;      /* 0 = auto */
+    size_t segment_bytes; /* 0 = 512 KiB */
+} rk_npu_rk3562_packed_b_config;
+typedef struct {
+    int N, K;
+    int tile_n;
+    size_t tile_k, n_tiles, k_tiles, segments;
+} rk_npu_rk3562_packed_b_info;
 rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create(
     rk_npu_iommu_domain* domain, int N, int K);
 rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_ex(
     rk_npu_iommu_domain* domain, int N, int K, int k_tile);
 rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_seg(
     rk_npu_iommu_domain* domain, int N, int K, int k_tile, size_t segment_bytes);
+rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_config(
+    rk_npu_iommu_domain* domain, const rk_npu_rk3562_packed_b_config* config);
+int rk_npu_rk3562_packed_b_info_get(const rk_npu_rk3562_packed_b* packed_b,
+                                    rk_npu_rk3562_packed_b_info* info);
 int rk_npu_rk3562_packed_b_upload(rk_npu_rk3562_packed_b* packed_b,
                                   const uint16_t* b);
 const rk_npu_mem* rk_npu_rk3562_packed_b_mem(const rk_npu_rk3562_packed_b* packed_b);
@@ -148,13 +164,25 @@ typedef struct {
     int k_tile;
     int split_k;
     uint32_t core_mask;
+    int dynamic_b;   /* 1 = allocate B staging for run_host; 0 = packed/device only */
+    int tile_m;      /* 0 = 256 */
+    int tile_n;      /* 0 = 128 */
 } rk_npu_rk3562_gemm_config;
+
+typedef struct {
+    int M, N, K;
+    int tile_m, tile_n;
+    size_t tile_k, k_tiles, m_tiles, n_tiles, slots;
+    int dynamic_b;
+} rk_npu_rk3562_gemm_info;
 
 typedef struct rk_npu_rk3562_gemm_plan rk_npu_rk3562_gemm_plan;
 rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create(
     rk_npu_iommu_domain* domain, int M, int N, int K);
 rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
     rk_npu_iommu_domain* domain, const rk_npu_rk3562_gemm_config* config);
+int rk_npu_rk3562_gemm_plan_info(const rk_npu_rk3562_gemm_plan* plan,
+                                 rk_npu_rk3562_gemm_info* info);
 int rk_npu_rk3562_gemm_plan_pack_b(rk_npu_rk3562_gemm_plan* plan,
                                    const uint16_t* b);
 int rk_npu_rk3562_gemm_plan_run(rk_npu_rk3562_gemm_plan* plan, int M,
