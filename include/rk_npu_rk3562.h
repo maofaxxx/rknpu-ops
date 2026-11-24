@@ -106,6 +106,14 @@ int rk_npu_rk3562_attention_f16(rk_npu_iommu_domain* domain, int query_heads, in
  * has one NPU core, so the plan is single-core and not thread-safe; serialize
  * run() calls per plan.
  */
+typedef struct rk_npu_rk3562_packed_b rk_npu_rk3562_packed_b;
+rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create(
+    rk_npu_iommu_domain* domain, int N, int K);
+int rk_npu_rk3562_packed_b_upload(rk_npu_rk3562_packed_b* packed_b,
+                                  const uint16_t* b);
+const rk_npu_mem* rk_npu_rk3562_packed_b_mem(const rk_npu_rk3562_packed_b* packed_b);
+void rk_npu_rk3562_packed_b_free(rk_npu_rk3562_packed_b* packed_b);
+
 typedef struct rk_npu_rk3562_gemm_plan rk_npu_rk3562_gemm_plan;
 rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create(
     rk_npu_iommu_domain* domain, int M, int N, int K);
@@ -114,6 +122,21 @@ int rk_npu_rk3562_gemm_plan_pack_b(rk_npu_rk3562_gemm_plan* plan,
 int rk_npu_rk3562_gemm_plan_run(rk_npu_rk3562_gemm_plan* plan, int M,
                                 const uint16_t* a, float* c);
 void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan);
+
+/* Three B execution modes for the same plan.  run_host() packs B into the
+ * plan workspace each call; run_packed() consumes an independently uploaded
+ * packed-B handle that may be shared by several plans; run_device_b() consumes
+ * a caller-owned NPU buffer already in the CNA-packed layout.  A packed-B
+ * handle matches a plan when N, K and the reduction tile are equal. */
+int rk_npu_rk3562_gemm_run_host(rk_npu_rk3562_gemm_plan* plan, int M,
+                                const uint16_t* a, const uint16_t* b, float* c);
+int rk_npu_rk3562_gemm_run_packed(rk_npu_rk3562_gemm_plan* plan, int M,
+                                  const uint16_t* a,
+                                  const rk_npu_rk3562_packed_b* packed_b,
+                                  float* c);
+int rk_npu_rk3562_gemm_run_device_b(rk_npu_rk3562_gemm_plan* plan, int M,
+                                    const uint16_t* a, const rk_npu_mem* b,
+                                    float* c);
 
 typedef struct {
     int weight_bits; /* 4 or 8 */

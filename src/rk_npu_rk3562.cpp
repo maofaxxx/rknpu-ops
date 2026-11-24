@@ -668,18 +668,34 @@ struct PlanImpl {
     int M = 0, N = 0, K = 0;
     size_t tile_k = 0, slots = 0, m_tiles = 0, n_tiles = 0, k_tiles = 0;
     TileBuffers buffers;
-    rk_npu_mem packed_b{};
-    bool has_b = false;
+    rk_npu_rk3562_packed_b* owned_b = nullptr;
 
     explicit PlanImpl(rk_npu_iommu_domain* d) : domain(d), buffers{d->ctx} {}
     ~PlanImpl() {
-        if (packed_b.handle) rk_npu_mem_free(domain->ctx, &packed_b);
+        if (owned_b) rk_npu_rk3562_packed_b_free(owned_b);
     }
 };
 
 }  // namespace
 
 struct rk_npu_rk3562_gemm_plan {
+    void* impl;
+};
+
+struct PackedBImpl {
+    rk_npu_iommu_domain* domain;
+    int N = 0, K = 0;
+    size_t tile_k = 0, n_tiles = 0, k_tiles = 0;
+    rk_npu_mem mem{};
+    bool uploaded = false;
+
+    explicit PackedBImpl(rk_npu_iommu_domain* d) : domain(d) {}
+    ~PackedBImpl() {
+        if (mem.handle) rk_npu_mem_free(domain->ctx, &mem);
+    }
+};
+
+struct rk_npu_rk3562_packed_b {
     void* impl;
 };
 
@@ -704,52 +720,40 @@ extern "C" int rk_npu_rk3562_f16f16f32(
         [](float value, size_t, size_t) { return value; });
 }
 
-extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create(
-    rk_npu_iommu_domain* domain, int M, int N, int K) {
-    if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0) return nullptr;
-    auto* p = new (std::nothrow) PlanImpl(domain);
+extern "C" rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create(
+    rk_npu_iommu_domain* domain, int N, int K) {
+    if (!domain || !domain->ctx || N <= 0 || K <= 0) return nullptr;
+    auto* p = new (std::nothrow) PackedBImpl(domain);
     if (!p) return nullptr;
-    p->M = M; p->N = N; p->K = K;
+    p->N = N; p->K = K;
     const size_t element_size = sizeof(uint16_t);
     size_t tile_k = reduction_tile(K, TilePrecision::FP16);
     const size_t max_tile_k = (192 * 1024) / ((TileM + TileN) * element_size);
     if (tile_k > max_tile_k) tile_k = max_tile_k;
     if (tile_k < 1) tile_k = 1;
     p->tile_k = tile_k;
-    p->k_tiles = (size_t(K) + tile_k - 1) / tile_k;
     p->n_tiles = (size_t(N) + TileN - 1) / TileN;
-    p->m_tiles = (size_t(M) + TileM - 1) / TileM;
-
-    size_t slots = ChainSlots;
-    const size_t a_bytes = TileM * tile_k * element_size;
-    const size_t c_bytes = TileM * TileN * sizeof(float);
+    p->k_tiles = (size_t(K) + tile_k - 1) / tile_k;
+    const size_t bytes = p->n_tiles * p->k_tiles * TileN * tile_k * element_size;
     constexpr size_t max_dma_bytes = 512 * 1024;
-    if (a_bytes) slots = std::min(slots, max_dma_bytes / a_bytes);
-    if (c_bytes) slots = std::min(slots, max_dma_bytes / c_bytes);
-    if (slots < 1) slots = 1;
-    p->slots = slots;
-    const int rc = prepare_tile(domain, p->buffers, TilePrecision::FP16, tile_k,
-                                true, false, RK_NPU_FUSE_NONE, slots, false, false);
-    if (rc != RK_NPU_OK) { delete p; return nullptr; }
-
-    const size_t packed_bytes = p->n_tiles * p->k_tiles * TileN * tile_k * element_size;
-    if (packed_bytes == 0 || packed_bytes > max_dma_bytes ||
-        rk_npu_mem_alloc(domain, packed_bytes, RK_NPU_MEM_DATA_DEFAULT, &p->packed_b) != RK_NPU_OK) {
-        delete p; return nullptr;
+    if (bytes == 0 || bytes > max_dma_bytes ||
+        rk_npu_mem_alloc(domain, bytes, RK_NPU_MEM_DATA_DEFAULT, &p->mem) != RK_NPU_OK) {
+        delete p;
+        return nullptr;
     }
-    auto* plan = new (std::nothrow) rk_npu_rk3562_gemm_plan{};
-    if (!plan) { delete p; return nullptr; }
-    plan->impl = p;
-    return plan;
+    auto* handle = new (std::nothrow) rk_npu_rk3562_packed_b{};
+    if (!handle) { delete p; return nullptr; }
+    handle->impl = p;
+    return handle;
 }
 
-extern "C" int rk_npu_rk3562_gemm_plan_pack_b(
-    rk_npu_rk3562_gemm_plan* plan, const uint16_t* b) {
-    if (!plan || !plan->impl || !b) return RK_NPU_ERR_PARAM;
-    auto* p = static_cast<PlanImpl*>(plan->impl);
+extern "C" int rk_npu_rk3562_packed_b_upload(
+    rk_npu_rk3562_packed_b* packed_b, const uint16_t* b) {
+    if (!packed_b || !packed_b->impl || !b) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PackedBImpl*>(packed_b->impl);
     const size_t weight_tile_n = 8;
     const size_t weight_tile_k = TileK;
-    auto* base = static_cast<uint16_t*>(p->packed_b.vaddr);
+    auto* base = static_cast<uint16_t*>(p->mem.vaddr);
     for (size_t nt = 0; nt < p->n_tiles; ++nt) {
         for (size_t kt = 0; kt < p->k_tiles; ++kt) {
             auto* tile = base + (nt * p->k_tiles + kt) * TileN * p->tile_k;
@@ -771,20 +775,114 @@ extern "C" int rk_npu_rk3562_gemm_plan_pack_b(
             }
         }
     }
-    const int rc = rk_npu_mem_sync(p->domain->ctx, &p->packed_b, RK_NPU_SYNC_TO_DEVICE);
-    if (rc == RK_NPU_OK) p->has_b = true;
+    const int rc = rk_npu_mem_sync(p->domain->ctx, &p->mem, RK_NPU_SYNC_TO_DEVICE);
+    if (rc == RK_NPU_OK) p->uploaded = true;
     return rc;
+}
+
+extern "C" void rk_npu_rk3562_packed_b_free(rk_npu_rk3562_packed_b* packed_b) {
+    if (!packed_b) return;
+    delete static_cast<PackedBImpl*>(packed_b->impl);
+    delete packed_b;
+}
+
+extern "C" const rk_npu_mem* rk_npu_rk3562_packed_b_mem(
+    const rk_npu_rk3562_packed_b* packed_b) {
+    if (!packed_b || !packed_b->impl) return nullptr;
+    return &static_cast<const PackedBImpl*>(packed_b->impl)->mem;
+}
+
+extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create(
+    rk_npu_iommu_domain* domain, int M, int N, int K) {
+    if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0) return nullptr;
+    auto* p = new (std::nothrow) PlanImpl(domain);
+    if (!p) return nullptr;
+    p->M = M; p->N = N; p->K = K;
+    const size_t element_size = sizeof(uint16_t);
+    size_t tile_k = reduction_tile(K, TilePrecision::FP16);
+    const size_t max_tile_k = (192 * 1024) / ((TileM + TileN) * element_size);
+    if (tile_k > max_tile_k) tile_k = max_tile_k;
+    if (tile_k < 1) tile_k = 1;
+    p->tile_k = tile_k;
+    p->k_tiles = (size_t(K) + tile_k - 1) / tile_k;
+    p->n_tiles = (size_t(N) + TileN - 1) / TileN;
+    p->m_tiles = (size_t(M) + TileM - 1) / TileM;
+
+    size_t slots = ChainSlots;
+    const size_t a_bytes = TileM * tile_k * element_size;
+    const size_t b_bytes = TileN * tile_k * element_size;
+    const size_t c_bytes = TileM * TileN * sizeof(float);
+    constexpr size_t max_dma_bytes = 512 * 1024;
+    if (a_bytes) slots = std::min(slots, max_dma_bytes / a_bytes);
+    if (b_bytes) slots = std::min(slots, max_dma_bytes / b_bytes);
+    if (c_bytes) slots = std::min(slots, max_dma_bytes / c_bytes);
+    if (slots < 1) slots = 1;
+    p->slots = slots;
+    const int rc = prepare_tile(domain, p->buffers, TilePrecision::FP16, tile_k,
+                                false, false, RK_NPU_FUSE_NONE, slots, false, false);
+    if (rc != RK_NPU_OK) { delete p; return nullptr; }
+    auto* plan = new (std::nothrow) rk_npu_rk3562_gemm_plan{};
+    if (!plan) { delete p; return nullptr; }
+    plan->impl = p;
+    return plan;
+}
+
+extern "C" int rk_npu_rk3562_gemm_run_host(
+    rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
+    const uint16_t* b, float* c) {
+    if (!plan || !plan->impl || !a || !b || !c) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
+    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a, b, c,
+        [](float value, size_t, size_t) { return value; },
+        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, nullptr);
+}
+
+extern "C" int rk_npu_rk3562_gemm_run_packed(
+    rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
+    const rk_npu_rk3562_packed_b* packed_b, float* c) {
+    if (!plan || !plan->impl || !packed_b || !packed_b->impl || !a || !c)
+        return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    const auto* pb = static_cast<const PackedBImpl*>(packed_b->impl);
+    if (!pb->uploaded || pb->N != p->N || pb->K != p->K || pb->tile_k != p->tile_k)
+        return RK_NPU_ERR_PARAM;
+    if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
+    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a,
+        reinterpret_cast<const uint16_t*>(pb->mem.vaddr), c,
+        [](float value, size_t, size_t) { return value; },
+        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &pb->mem);
+}
+
+extern "C" int rk_npu_rk3562_gemm_run_device_b(
+    rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
+    const rk_npu_mem* b, float* c) {
+    if (!plan || !plan->impl || !a || !b || !c) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
+    const size_t bytes = p->n_tiles * p->k_tiles * TileN * p->tile_k * sizeof(uint16_t);
+    if (b->size < bytes) return RK_NPU_ERR_PARAM;
+    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a,
+        reinterpret_cast<const uint16_t*>(b->vaddr), c,
+        [](float value, size_t, size_t) { return value; },
+        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, b);
+}
+
+extern "C" int rk_npu_rk3562_gemm_plan_pack_b(
+    rk_npu_rk3562_gemm_plan* plan, const uint16_t* b) {
+    if (!plan || !plan->impl || !b) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    if (!p->owned_b) p->owned_b = rk_npu_rk3562_packed_b_create(p->domain, p->N, p->K);
+    if (!p->owned_b) return RK_NPU_ERR_NOMEM;
+    return rk_npu_rk3562_packed_b_upload(p->owned_b, b);
 }
 
 extern "C" int rk_npu_rk3562_gemm_plan_run(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a, float* c) {
     if (!plan || !plan->impl || !a || !c) return RK_NPU_ERR_PARAM;
     auto* p = static_cast<PlanImpl*>(plan->impl);
-    if (!p->has_b || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
-    return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a,
-        reinterpret_cast<const uint16_t*>(p->packed_b.vaddr), c,
-        [](float value, size_t, size_t) { return value; },
-        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &p->packed_b);
+    if (!p->owned_b) return RK_NPU_ERR_PARAM;
+    return rk_npu_rk3562_gemm_run_packed(plan, M, a, p->owned_b, c);
 }
 
 extern "C" void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan) {
@@ -792,7 +890,6 @@ extern "C" void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan) {
     delete static_cast<PlanImpl*>(plan->impl);
     delete plan;
 }
-
 
 extern "C" int rk_npu_rk3562_bf16bf16f32(
     rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
