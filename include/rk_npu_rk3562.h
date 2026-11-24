@@ -15,9 +15,9 @@ extern "C" {
  * cross-K reduction returns partials to the CPU and accumulates them in K
  * order in FP32; INT8 accumulates modulo 2^32.  Device-side Add trees and
  * integer reductions are RK3588 features.  Transpose, positive stride,
- * padding, batch broadcast and native/panel layouts are also not part of
- * this API; the plan's run_device_b() is the only device-buffer mode and
- * expects an already CNA-packed B. */
+ * padding and batch broadcast are available through the plan's run_*_ex
+ * layout descriptor; native/panel layouts are not part of this API.
+ * run_device_b() expects an already CNA-packed B. */
 
 /* Single-core RK3562 INT8 GEMM, available with RK_NPU_SOC=rk3562.
  * A is M x K, B is K x N and C is M x N. All matrices are row-major
@@ -86,6 +86,25 @@ int rk_npu_rk3562_quant_f16(rk_npu_iommu_domain* domain, int M, int N, int K, in
                            const uint16_t* A, const int8_t* B, const float* A_scale,
                            const float* B_scale, uint16_t* C);
 
+/* Resident packed quantized weights.  weight_bits=4 validates [-8,7] once at
+ * upload; codes still occupy one int8_t each and use the INT8 kernel.  k_tile
+ * and tile_n select the GEMM tiling (0 = default); tile_n must be a multiple
+ * of 16.  A handle matches a run when N, K, weight_bits and tiling agree.
+ * Each handle owns a reusable GEMM scratch chain and is not thread-safe. */
+typedef struct rk_npu_rk3562_quant_b rk_npu_rk3562_quant_b;
+rk_npu_rk3562_quant_b* rk_npu_rk3562_quant_b_create(
+    rk_npu_iommu_domain* domain, int N, int K, int weight_bits, int k_tile, int tile_n);
+int rk_npu_rk3562_quant_b_upload(rk_npu_rk3562_quant_b* packed_b, const int8_t* B);
+void rk_npu_rk3562_quant_b_free(rk_npu_rk3562_quant_b* packed_b);
+int rk_npu_rk3562_quant_f32_packed(rk_npu_iommu_domain* domain, int M, int N, int K,
+                                   int weight_bits, const float* A, const float* A_scale,
+                                   const rk_npu_rk3562_quant_b* B, const float* B_scale,
+                                   float* C);
+int rk_npu_rk3562_quant_f16_packed(rk_npu_iommu_domain* domain, int M, int N, int K,
+                                   int weight_bits, const uint16_t* A, const float* A_scale,
+                                   const rk_npu_rk3562_quant_b* B, const float* B_scale,
+                                   uint16_t* C);
+
 /* W4A8 gate/up and down projections use INT8 NPU GEMM. SiLU and multiplication
  * run on CPU. gate_up[K,2H] stores H gate columns then H up columns.
  * Down[H,N] is row-major. Scales are per weight column.
@@ -96,6 +115,16 @@ int rk_npu_rk3562_w4a8_swiglu(rk_npu_iommu_domain* domain, int M, int H, int K,
 int rk_npu_rk3562_w4a8_ffn(rk_npu_iommu_domain* domain, int M, int N, int K, int H,
                           const float* A, const int8_t* gate_up, const float* gate_up_scale,
                           const int8_t* down, const float* down_scale, float* C);
+
+/* Same SwiGLU and complete FFN with resident packed weights. */
+int rk_npu_rk3562_w4a8_swiglu_packed(rk_npu_iommu_domain* domain, int M, int H, int K,
+                                     const float* A, const rk_npu_rk3562_quant_b* gate_up,
+                                     const float* gate_up_scale, float* middle);
+int rk_npu_rk3562_w4a8_ffn_packed(rk_npu_iommu_domain* domain, int M, int N, int K, int H,
+                                  const float* A, const rk_npu_rk3562_quant_b* gate_up,
+                                  const float* gate_up_scale,
+                                  const rk_npu_rk3562_quant_b* down,
+                                  const float* down_scale, float* C);
 
 /* One batch of compact [head,token,dim] FP16 GQA/MHA/MQA, FP32 output.
  * Both matmuls run on the NPU. Softmax is CPU FP32; probabilities round to
@@ -108,6 +137,27 @@ int rk_npu_rk3562_attention_f16(rk_npu_iommu_domain* domain, int query_heads, in
                                int queries, int keys, int dim, const uint16_t* Q,
                                const uint16_t* K, const uint16_t* V, float scale,
                                int causal_offset, const uint8_t* mask, float* output);
+
+/* Broadcast/strided mask and FP16 output for the stateless attention entry.
+ * stride values are in bytes; a zero stride means compact.  head_broadcast=1
+ * shares one [queries,keys] plane across heads.  The mask element is
+ * mask[head*head_stride + query*query_stride + key*key_stride]. */
+typedef struct {
+    size_t query_stride, key_stride, head_stride;
+    int head_broadcast;
+} rk_npu_rk3562_attention_mask;
+
+int rk_npu_rk3562_attention_f16_ex(rk_npu_iommu_domain* domain, int query_heads,
+                                   int kv_heads, int queries, int keys, int dim,
+                                   const uint16_t* Q, const uint16_t* K, const uint16_t* V,
+                                   float scale, int causal_offset, const uint8_t* mask,
+                                   const rk_npu_rk3562_attention_mask* mask_layout,
+                                   float* output);
+int rk_npu_rk3562_attention_f16_half(rk_npu_iommu_domain* domain, int query_heads,
+                                     int kv_heads, int queries, int keys, int dim,
+                                     const uint16_t* Q, const uint16_t* K, const uint16_t* V,
+                                     float scale, int causal_offset, const uint8_t* mask,
+                                     uint16_t* output);
 
 /* FP16 GEMM plan for repeated calls with a fixed weight.  The plan keeps the
  * CNA command templates and A/C buffers; the packed-B handle owns a
@@ -302,6 +352,35 @@ int rk_npu_rk3562_moe_i8(rk_npu_iommu_domain* domain, int rows, int hidden, int 
                         const int8_t* input, const float* row_scales, int expert_count,
                         const rk_npu_rk3562_expert* experts, const rk_npu_rk3562_expert* shared,
                         int top_k, const int32_t* expert_ids, const float* route_weights, float* output);
+
+/* MoE with resident packed expert weights.  Both projections of an expert must
+ * use the same weight_bits and the handles must match hidden/intermediate.
+ * A workspace caches the two GEMM scratch sets across calls and is optional;
+ * it must be created for the same hidden/intermediate and domain. */
+typedef struct {
+    int weight_bits; /* 4 or 8 */
+    const rk_npu_rk3562_quant_b* gate_up;
+    const float* gate_up_scale;
+    const rk_npu_rk3562_quant_b* down;
+    const float* down_scale;
+} rk_npu_rk3562_expert_packed;
+
+typedef struct rk_npu_rk3562_moe_workspace rk_npu_rk3562_moe_workspace;
+rk_npu_rk3562_moe_workspace* rk_npu_rk3562_moe_workspace_create(
+    rk_npu_iommu_domain* domain, int hidden, int intermediate);
+void rk_npu_rk3562_moe_workspace_free(rk_npu_rk3562_moe_workspace* workspace);
+
+int rk_npu_rk3562_moe_f32_packed(
+    rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+    const float* input, int expert_count, const rk_npu_rk3562_expert_packed* experts,
+    const rk_npu_rk3562_expert_packed* shared, int top_k, const int32_t* expert_ids,
+    const float* route_weights, float* output, rk_npu_rk3562_moe_workspace* workspace);
+int rk_npu_rk3562_moe_i8_packed(
+    rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+    const int8_t* input, const float* row_scales, int expert_count,
+    const rk_npu_rk3562_expert_packed* experts, const rk_npu_rk3562_expert_packed* shared,
+    int top_k, const int32_t* expert_ids, const float* route_weights, float* output,
+    rk_npu_rk3562_moe_workspace* workspace);
 
 /* FP16 caches grow as needed up to the caller-provided capacity. The NPU reads
  * packed K/V directly. Append writes only new tokens and synchronizes their

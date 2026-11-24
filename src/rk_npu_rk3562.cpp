@@ -44,14 +44,23 @@ struct TileBuffers {
     size_t weight_word = 0;
     size_t command_stride = 0;
     size_t body_words = 0;
-    size_t tile_m = TileM, tile_n = TileN;
+    size_t tile_m = TileM, tile_n = TileN, tile_k = 0;
     size_t c_stride = TileOutputBytes;
     bool gelu = false;
 
-    ~TileBuffers() {
+    ~TileBuffers() { reset(); }
+
+    void reset() {
         for (auto* buffer : {&task, &commands, &c, &b, &a}) {
             if (buffer->handle) rk_npu_mem_free(ctx, buffer);
+            *buffer = rk_npu_mem{};
         }
+        a_stride = b_stride = weight_word = command_stride = body_words = 0;
+        c_stride = TileOutputBytes;
+        tile_m = TileM;
+        tile_n = TileN;
+        tile_k = 0;
+        gelu = false;
     }
 };
 
@@ -90,6 +99,12 @@ size_t k_align_up(size_t value, size_t align) {
     return align ? (value + align - 1) / align * align : value;
 }
 
+/* Quantized calls are often decode-shaped (M = 1).  Shrink the A/C tile to
+ * the next multiple of 16 rows instead of computing a full 256-row tile. */
+size_t quant_tile_m(size_t rows) {
+    return std::min(TileM, std::max<size_t>(16, (rows + 15) / 16 * 16));
+}
+
 size_t resolve_k_tile(size_t K, int k_tile, int split_k, TilePrecision precision,
                       size_t tile_m = TileM, size_t tile_n = TileN) {
     const size_t cap = k_tile_cap_for(tile_m, tile_n, precision);
@@ -121,6 +136,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
                  bool standalone_add = false, bool gelu = false, size_t tile_m = TileM, size_t tile_n = TileN) {
     buffers.tile_m = tile_m;
     buffers.tile_n = tile_n;
+    buffers.tile_k = tile_k;
     buffers.c_stride = tile_m * tile_n * sizeof(float);
     const bool fused = op != RK_NPU_FUSE_NONE;
     const bool rdma_active = fused || gelu;
@@ -640,8 +656,12 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
         if (slots < 1) slots = 1;
     }
     if (!buffers.commands.handle) {
-        const int prepared = prepare_tile(domain, buffers, precision, tile_k, false, HalfOutput, op, slots, false, gelu_bias != nullptr, tile_m, tile_n);
+        const int prepared = prepare_tile(domain, buffers, precision, tile_k, false,
+                                          HalfOutput, op, slots, false, gelu_bias != nullptr, tile_m, tile_n);
         if (prepared != RK_NPU_OK) return prepared;
+    } else if (buffers.tile_m != tile_m || buffers.tile_n != tile_n ||
+               buffers.tile_k != tile_k) {
+        return RK_NPU_ERR_PARAM;
     }
 
     struct Tile { size_t batch, m, n, k; };
@@ -786,10 +806,13 @@ struct PackedBImpl {
     int N = 0, K = 0;
     size_t tile_k = 0, tile_n = 0, n_tiles = 0, k_tiles = 0;
     size_t tile_bytes = 0, tiles_per_segment = 0;
+    TilePrecision precision = TilePrecision::FP16;
+    int weight_bits = 8;
     std::vector<rk_npu_mem> segments;
     bool uploaded = false;
+    mutable TileBuffers scratch;
 
-    explicit PackedBImpl(rk_npu_iommu_domain* d) : domain(d) {}
+    explicit PackedBImpl(rk_npu_iommu_domain* d) : domain(d), scratch{d->ctx} {}
     ~PackedBImpl() {
         for (auto& segment : segments)
             if (segment.handle) rk_npu_mem_free(domain->ctx, &segment);
@@ -797,6 +820,10 @@ struct PackedBImpl {
 };
 
 struct rk_npu_rk3562_packed_b {
+    void* impl;
+};
+
+struct rk_npu_rk3562_quant_b {
     void* impl;
 };
 
@@ -823,18 +850,26 @@ extern "C" int rk_npu_rk3562_f16f16f32(
 
 rk_npu_rk3562_packed_b* packed_b_create_impl(
     rk_npu_iommu_domain* domain, int N, int K, size_t tile_k, size_t tile_n,
-    size_t segment_bytes) {
+    size_t segment_bytes, TilePrecision precision = TilePrecision::FP16,
+    int weight_bits = 8) {
     if (!domain || !domain->ctx || N <= 0 || K <= 0 || tile_k == 0) return nullptr;
     if (tile_n < 8 || tile_n > 256 || tile_n % 8 != 0) return nullptr;
+    if (precision == TilePrecision::INT8) {
+        if ((weight_bits != 4 && weight_bits != 8) || tile_n % 16 != 0) return nullptr;
+    } else if (precision != TilePrecision::FP16) {
+        return nullptr;
+    }
     if (segment_bytes == 0) segment_bytes = 512 * 1024;
     auto* p = new (std::nothrow) PackedBImpl(domain);
     if (!p) return nullptr;
     p->N = N; p->K = K;
     p->tile_k = tile_k;
     p->tile_n = tile_n;
+    p->precision = precision;
+    p->weight_bits = weight_bits;
     p->n_tiles = (size_t(N) + tile_n - 1) / tile_n;
     p->k_tiles = (size_t(K) + tile_k - 1) / tile_k;
-    const size_t element_size = k_element_size(TilePrecision::FP16);
+    const size_t element_size = k_element_size(precision);
     p->tile_bytes = tile_n * tile_k * element_size;
     p->tiles_per_segment = p->tile_bytes ? segment_bytes / p->tile_bytes : 0;
     if (p->tile_bytes == 0 || p->tiles_per_segment == 0) { delete p; return nullptr; }
@@ -891,20 +926,18 @@ extern "C" rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_config(
                                 cfg->segment_bytes);
 }
 
-extern "C" int rk_npu_rk3562_packed_b_upload(
-    rk_npu_rk3562_packed_b* packed_b, const uint16_t* b) {
-    if (!packed_b || !packed_b->impl || !b) return RK_NPU_ERR_PARAM;
-    auto* p = static_cast<PackedBImpl*>(packed_b->impl);
-    const size_t weight_tile_n = 8;
+template <typename Element>
+int packed_b_upload_impl(PackedBImpl* p, const Element* b) {
+    const size_t weight_tile_n = p->precision == TilePrecision::INT8 ? 16 : 8;
     const size_t weight_tile_k = TileK;
     for (size_t nt = 0; nt < p->n_tiles; ++nt) {
         for (size_t kt = 0; kt < p->k_tiles; ++kt) {
             const size_t tile_index = nt * p->k_tiles + kt;
             const size_t seg = tile_index / p->tiles_per_segment;
             const size_t off = (tile_index % p->tiles_per_segment) * p->tile_bytes;
-            auto* tile = reinterpret_cast<uint16_t*>(
+            auto* tile = reinterpret_cast<Element*>(
                 static_cast<char*>(p->segments[seg].vaddr) + off);
-            std::fill_n(tile, p->tile_n * p->tile_k, uint16_t(0));
+            std::fill_n(tile, p->tile_n * p->tile_k, Element(0));
             for (size_t start = 0; start < p->tile_k; start += weight_tile_k) {
                 const size_t span = std::min(weight_tile_k, p->tile_k - start);
                 const size_t abs_k = kt * p->tile_k + start;
@@ -928,6 +961,49 @@ extern "C" int rk_npu_rk3562_packed_b_upload(
     }
     p->uploaded = true;
     return RK_NPU_OK;
+}
+
+extern "C" int rk_npu_rk3562_packed_b_upload(
+    rk_npu_rk3562_packed_b* packed_b, const uint16_t* b) {
+    if (!packed_b || !packed_b->impl || !b) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PackedBImpl*>(packed_b->impl);
+    if (p->precision != TilePrecision::FP16) return RK_NPU_ERR_PARAM;
+    return packed_b_upload_impl(p, b);
+}
+
+extern "C" rk_npu_rk3562_quant_b* rk_npu_rk3562_quant_b_create(
+    rk_npu_iommu_domain* domain, int N, int K, int weight_bits, int k_tile, int tile_n) {
+    if ((weight_bits != 4 && weight_bits != 8) || N <= 0 || K <= 0) return nullptr;
+    const size_t tn = tile_n ? size_t(tile_n) : TileN;
+    if (tn < 16 || tn > 256 || tn % 16 != 0) return nullptr;
+    const size_t tk = resolve_k_tile(K, k_tile, 0, TilePrecision::INT8, TileM, tn);
+    if (!tk) return nullptr;
+    auto* created = packed_b_create_impl(domain, N, K, tk, tn, 512 * 1024,
+                                         TilePrecision::INT8, weight_bits);
+    if (!created) return nullptr;
+    auto* handle = new (std::nothrow) rk_npu_rk3562_quant_b{};
+    if (!handle) { delete static_cast<PackedBImpl*>(created->impl); delete created; return nullptr; }
+    handle->impl = created->impl;
+    delete created;
+    return handle;
+}
+
+extern "C" int rk_npu_rk3562_quant_b_upload(
+    rk_npu_rk3562_quant_b* packed_b, const int8_t* b) {
+    if (!packed_b || !packed_b->impl || !b) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PackedBImpl*>(packed_b->impl);
+    if (p->precision != TilePrecision::INT8) return RK_NPU_ERR_PARAM;
+    if (p->weight_bits == 4 &&
+        !std::all_of(b, b + size_t(p->K) * p->N,
+                     [](int8_t code) { return code >= -8 && code <= 7; }))
+        return RK_NPU_ERR_PARAM;
+    return packed_b_upload_impl(p, b);
+}
+
+extern "C" void rk_npu_rk3562_quant_b_free(rk_npu_rk3562_quant_b* packed_b) {
+    if (!packed_b) return;
+    delete static_cast<PackedBImpl*>(packed_b->impl);
+    delete packed_b;
 }
 
 extern "C" void rk_npu_rk3562_packed_b_free(rk_npu_rk3562_packed_b* packed_b) {
@@ -1310,14 +1386,17 @@ float activation_value(Input input) {
 template <typename Input, typename Output>
 int run_quant(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
               const Input* a, const int8_t* b, const float* scales_a,
-              const float* scales_b, Output* c, bool nearest_even = false, TileBuffers* scratch = nullptr) {
-    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || !b || !scales_b || !c ||
+              const float* scales_b, Output* c, bool nearest_even = false,
+              TileBuffers* scratch = nullptr, const BSource* resident_b = nullptr,
+              size_t k_tile_override = 0, size_t tile_m = 0, size_t tile_n = TileN) {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || (!b && !resident_b) || !scales_b || !c ||
         (weight_bits != 4 && weight_bits != 8) ||
         uint64_t(M) * K > PTRDIFF_MAX / sizeof(*a) || uint64_t(K) * N > PTRDIFF_MAX ||
         uint64_t(M) * N > PTRDIFF_MAX / sizeof(*c))
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
-    if (weight_bits == 4 && !i4_codes(b, size_t(K) * N)) return RK_NPU_ERR_PARAM;
+    if (tile_m == 0) tile_m = quant_tile_m(M);
+    if (weight_bits == 4 && !resident_b && !i4_codes(b, size_t(K) * N)) return RK_NPU_ERR_PARAM;
     for (int n = 0; n < N; ++n)
         if (!std::isfinite(scales_b[n]) || !(scales_b[n] > 0)) return RK_NPU_ERR_PARAM;
 
@@ -1366,14 +1445,16 @@ int run_quant(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
                                                                      row_scale.data(), codes.data());
     }
 
-    return run_gemm<int8_t, uint32_t>(domain, M, N, K, 1, codes.data(), b, c,
+    return run_gemm<int8_t, uint32_t>(domain, M, N, K, 1, codes.data(),
+        resident_b ? nullptr : b, c,
         [&row_scale, scales_b, N](uint32_t bits, size_t index, size_t col) -> Output {
             const float value = (float(signed_accumulator(bits)) * row_scale[index / N]) * scales_b[col];
             if constexpr (std::is_same_v<Output, uint16_t>)
                 return rknpu2_matmul_open::bits::float_to_half(value);
             else
                 return value;
-        }, TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, scratch);
+        }, TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, scratch, false, nullptr,
+        resident_b, k_tile_override, tile_m, tile_n);
 }
 
 }  // namespace
@@ -1406,16 +1487,94 @@ extern "C" int rk_npu_rk3562_quant_f16(
     return RK_NPU_ERR_NOMEM;
 }
 
-extern "C" int rk_npu_rk3562_w4a8_swiglu(
-    rk_npu_iommu_domain* domain, int M, int H, int K, const float* a,
-    const int8_t* gate_up, const float* gate_up_scale, float* middle) try {
+namespace {
+
+const PackedBImpl* quant_handle(const rk_npu_rk3562_quant_b* packed_b, int N, int K,
+                                int weight_bits) {
+    if (!packed_b || !packed_b->impl) return nullptr;
+    const auto* p = static_cast<const PackedBImpl*>(packed_b->impl);
+    if (!p->uploaded || p->precision != TilePrecision::INT8 || p->N != N || p->K != K ||
+        p->weight_bits != weight_bits || p->segments.empty() ||
+        p->tiles_per_segment == 0 || p->tile_bytes == 0)
+        return nullptr;
+    return p;
+}
+
+BSource quant_source(const PackedBImpl* p) {
+    return BSource{p->segments.data(), p->segments.size(), p->tiles_per_segment,
+                   p->tile_bytes, p->k_tiles};
+}
+
+/* Reuse one scratch chain per resident-weight handle.  The tile geometry only
+ * changes when the caller changes M or the handle's tile_n. */
+TileBuffers* ensure_scratch(TileBuffers* scratch, size_t tile_m, size_t tile_n,
+                            size_t tile_k) {
+    if (scratch->commands.handle &&
+        (scratch->tile_m != tile_m || scratch->tile_n != tile_n ||
+         scratch->tile_k != tile_k))
+        scratch->reset();
+    return scratch;
+}
+
+TileBuffers* quant_scratch(const PackedBImpl* p, size_t tile_m, size_t tile_n) {
+    return ensure_scratch(&p->scratch, tile_m, tile_n, p->tile_k);
+}
+
+}  // namespace
+
+extern "C" int rk_npu_rk3562_quant_f32_packed(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+    const float* a, const float* scales_a, const rk_npu_rk3562_quant_b* packed_b,
+    const float* scales_b, float* c) try {
+    const auto* p = quant_handle(packed_b, N, K, weight_bits);
+    if (!p) return RK_NPU_ERR_PARAM;
+    const size_t tile_m = quant_tile_m(M);
+    const BSource src = quant_source(p);
+    return run_quant(domain, M, N, K, weight_bits, a, nullptr, scales_a, scales_b, c,
+                     false, quant_scratch(p, tile_m, p->tile_n), &src, p->tile_k,
+                     tile_m, p->tile_n);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_quant_f16_packed(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+    const uint16_t* a, const float* scales_a, const rk_npu_rk3562_quant_b* packed_b,
+    const float* scales_b, uint16_t* c) try {
+    const auto* p = quant_handle(packed_b, N, K, weight_bits);
+    if (!p) return RK_NPU_ERR_PARAM;
+    const size_t tile_m = quant_tile_m(M);
+    const BSource src = quant_source(p);
+    return run_quant(domain, M, N, K, weight_bits, a, nullptr, scales_a, scales_b, c,
+                     false, quant_scratch(p, tile_m, p->tile_n), &src, p->tile_k,
+                     tile_m, p->tile_n);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+namespace {
+
+int w4a8_swiglu_impl(rk_npu_iommu_domain* domain, int M, int H, int K, const float* a,
+                     const int8_t* gate_up, const rk_npu_rk3562_quant_b* packed,
+                     const float* gate_up_scale, float* middle) {
     if (!domain || M <= 0 || H <= 0 || K <= 0 || H > std::numeric_limits<int>::max() / 2 ||
-        uint64_t(M) * H * 2 > PTRDIFF_MAX / sizeof(float) || !a || !gate_up ||
-        !gate_up_scale || !middle)
+        uint64_t(M) * H * 2 > PTRDIFF_MAX / sizeof(float) || !a ||
+        (!gate_up && !packed) || !gate_up_scale || !middle)
         return RK_NPU_ERR_PARAM;
     std::vector<float> projected(size_t(M) * H * 2);
-    const int result = run_quant(domain, M, H * 2, K, 4, a, gate_up,
-                                 nullptr, gate_up_scale, projected.data());
+    int result;
+    if (packed) {
+        const auto* p = quant_handle(packed, 2 * H, K, 4);
+        if (!p) return RK_NPU_ERR_PARAM;
+        const size_t tile_m = quant_tile_m(M);
+        const BSource src = quant_source(p);
+        result = run_quant(domain, M, H * 2, K, 4, a, nullptr, nullptr, gate_up_scale,
+                           projected.data(), false, quant_scratch(p, tile_m, p->tile_n),
+                           &src, p->tile_k, tile_m, p->tile_n);
+    } else {
+        result = run_quant(domain, M, H * 2, K, 4, a, gate_up, nullptr, gate_up_scale,
+                           projected.data());
+    }
     if (result != RK_NPU_OK) return result;
     for (int m = 0; m < M; ++m) {
         const float* row = projected.data() + size_t(m) * H * 2;
@@ -1425,6 +1584,47 @@ extern "C" int rk_npu_rk3562_w4a8_swiglu(
         }
     }
     return RK_NPU_OK;
+}
+
+int w4a8_ffn_impl(rk_npu_iommu_domain* domain, int M, int N, int K, int H, const float* a,
+                  const int8_t* gate_up, const rk_npu_rk3562_quant_b* packed_gate_up,
+                  const float* gate_up_scale, const int8_t* down,
+                  const rk_npu_rk3562_quant_b* packed_down, const float* down_scale, float* c) {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || H <= 0 ||
+        uint64_t(M) * H > PTRDIFF_MAX / sizeof(float) || !a ||
+        (!gate_up && !packed_gate_up) || !gate_up_scale ||
+        (!down && !packed_down) || !down_scale || !c)
+        return RK_NPU_ERR_PARAM;
+    std::vector<float> middle(size_t(M) * H);
+    const int result = w4a8_swiglu_impl(domain, M, H, K, a, gate_up, packed_gate_up,
+                                        gate_up_scale, middle.data());
+    if (result != RK_NPU_OK) return result;
+    if (packed_down) {
+        const auto* p = quant_handle(packed_down, N, H, 4);
+        if (!p) return RK_NPU_ERR_PARAM;
+        const size_t tile_m = quant_tile_m(M);
+        const BSource src = quant_source(p);
+        return run_quant(domain, M, N, H, 4, middle.data(), nullptr, nullptr, down_scale, c,
+                         false, quant_scratch(p, tile_m, p->tile_n), &src, p->tile_k,
+                         tile_m, p->tile_n);
+    }
+    return run_quant(domain, M, N, H, 4, middle.data(), down, nullptr, down_scale, c);
+}
+
+}  // namespace
+
+extern "C" int rk_npu_rk3562_w4a8_swiglu(
+    rk_npu_iommu_domain* domain, int M, int H, int K, const float* a,
+    const int8_t* gate_up, const float* gate_up_scale, float* middle) try {
+    return w4a8_swiglu_impl(domain, M, H, K, a, gate_up, nullptr, gate_up_scale, middle);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_w4a8_swiglu_packed(
+    rk_npu_iommu_domain* domain, int M, int H, int K, const float* a,
+    const rk_npu_rk3562_quant_b* gate_up, const float* gate_up_scale, float* middle) try {
+    return w4a8_swiglu_impl(domain, M, H, K, a, nullptr, gate_up, gate_up_scale, middle);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
@@ -1433,32 +1633,83 @@ extern "C" int rk_npu_rk3562_w4a8_ffn(
     rk_npu_iommu_domain* domain, int M, int N, int K, int H, const float* a,
     const int8_t* gate_up, const float* gate_up_scale,
     const int8_t* down, const float* down_scale, float* c) try {
-    if (!domain || M <= 0 || N <= 0 || K <= 0 || H <= 0 ||
-        uint64_t(M) * H > PTRDIFF_MAX / sizeof(float) || !a || !gate_up ||
-        !gate_up_scale || !down || !down_scale || !c)
-        return RK_NPU_ERR_PARAM;
-    std::vector<float> middle(size_t(M) * H);
-    const int result = rk_npu_rk3562_w4a8_swiglu(domain, M, H, K, a, gate_up,
-                                                gate_up_scale, middle.data());
-    if (result != RK_NPU_OK) return result;
-    return run_quant(domain, M, N, H, 4, middle.data(), down, nullptr, down_scale, c);
+    return w4a8_ffn_impl(domain, M, N, K, H, a, gate_up, nullptr, gate_up_scale,
+                         down, nullptr, down_scale, c);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
 
+extern "C" int rk_npu_rk3562_w4a8_ffn_packed(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int H, const float* a,
+    const rk_npu_rk3562_quant_b* gate_up, const float* gate_up_scale,
+    const rk_npu_rk3562_quant_b* down, const float* down_scale, float* c) try {
+    return w4a8_ffn_impl(domain, M, N, K, H, a, nullptr, gate_up, gate_up_scale,
+                         nullptr, down, down_scale, c);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+struct rk_npu_rk3562_moe_workspace {
+    rk_npu_iommu_domain* domain;
+    int hidden, intermediate;
+    size_t tile_m = 0;
+    TileBuffers gate_up, down;
+
+    rk_npu_rk3562_moe_workspace(rk_npu_iommu_domain* d, int h, int i)
+        : domain(d), hidden(h), intermediate(i), gate_up{d->ctx}, down{d->ctx} {}
+
+    void use_tile_m(size_t tile) {
+        if (tile_m == tile) return;
+        gate_up.reset();
+        down.reset();
+        tile_m = tile;
+    }
+};
+
 namespace {
 
+struct ExpertData {
+    int weight_bits = 8;
+    const int8_t* gate_up = nullptr;
+    const float* gate_up_scale = nullptr;
+    const int8_t* down = nullptr;
+    const float* down_scale = nullptr;
+    const rk_npu_rk3562_quant_b* gate_up_packed = nullptr;
+    const rk_npu_rk3562_quant_b* down_packed = nullptr;
+};
+
+ExpertData make_expert(const rk_npu_rk3562_expert& expert) {
+    ExpertData out;
+    out.weight_bits = expert.weight_bits;
+    out.gate_up = expert.gate_up;
+    out.gate_up_scale = expert.gate_up_scale;
+    out.down = expert.down;
+    out.down_scale = expert.down_scale;
+    return out;
+}
+
+ExpertData make_expert(const rk_npu_rk3562_expert_packed& expert) {
+    ExpertData out;
+    out.weight_bits = expert.weight_bits;
+    out.gate_up_scale = expert.gate_up_scale;
+    out.down_scale = expert.down_scale;
+    out.gate_up_packed = expert.gate_up;
+    out.down_packed = expert.down;
+    return out;
+}
+
 template <typename Input>
-int run_moe(
+int run_moe_impl(
     rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
-    const Input* input, const float* row_scales, int expert_count, const rk_npu_rk3562_expert* experts,
-    const rk_npu_rk3562_expert* shared, int top_k, const int32_t* expert_ids,
-    const float* route_weights, float* output) {
+    const Input* input, const float* row_scales, int expert_count, const ExpertData* experts,
+    const ExpertData* shared, int top_k, const int32_t* expert_ids,
+    const float* route_weights, float* output, rk_npu_rk3562_moe_workspace* workspace) {
     if (!domain || !domain->ctx || rows <= 0 || hidden <= 0 || intermediate <= 0 ||
         intermediate > std::numeric_limits<int>::max() / 2 || expert_count <= 0 ||
         top_k <= 0 || !input || !experts || !expert_ids || !route_weights || !output ||
         uint64_t(rows) * hidden > PTRDIFF_MAX / sizeof(float) ||
-        uint64_t(rows) * top_k > PTRDIFF_MAX / sizeof(float))
+        uint64_t(rows) * top_k > PTRDIFF_MAX / sizeof(float) ||
+        uint64_t(hidden) * intermediate * 2 > PTRDIFF_MAX)
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
     for (size_t i = 0; i < size_t(rows) * top_k; ++i)
@@ -1473,59 +1724,207 @@ int run_moe(
                 return RK_NPU_ERR_PARAM;
     }
 
-    std::vector<float> projected(size_t(intermediate) * 2), middle(intermediate), down(hidden);
-    TileBuffers gate_up_scratch{domain->ctx}, down_scratch{domain->ctx};
-    auto project_expert = [&](const rk_npu_rk3562_expert& expert, int row, float coefficient) {
-        const auto* token = input + size_t(row) * hidden;
+    // Group rows by expert so one GEMM covers every route of an expert within
+    // a chunk.  Per-route results are staged and combined in the original
+    // (row, slot) order, so the output is bit-identical to the per-row loop.
+    constexpr size_t TempBudget = 32 * 1024 * 1024;
+    const size_t bytes_per_row =
+        ((2 * size_t(top_k) + 1) * hidden + 3 * size_t(top_k) * intermediate) * sizeof(float);
+    size_t chunk_size = bytes_per_row ? TempBudget / bytes_per_row : size_t(rows);
+    chunk_size = std::max<size_t>(1, std::min<size_t>(64, std::min<size_t>(chunk_size, rows)));
+    const int chunk = int(chunk_size);
+    const size_t group_capacity = chunk_size * size_t(top_k);
+    const size_t group_span = std::max(size_t(2) * intermediate, size_t(hidden));
+    if (group_capacity > PTRDIFF_MAX / sizeof(float) / group_span) return RK_NPU_ERR_PARAM;
+    const size_t tile_m = quant_tile_m(group_capacity);
+
+    TileBuffers local_gate_up{domain->ctx}, local_down{domain->ctx};
+    TileBuffers* gate_up_scratch = &local_gate_up;
+    TileBuffers* down_scratch = &local_down;
+    if (workspace) {
+        if (workspace->domain != domain || workspace->hidden != hidden ||
+            workspace->intermediate != intermediate)
+            return RK_NPU_ERR_PARAM;
+        workspace->use_tile_m(tile_m);
+        gate_up_scratch = &workspace->gate_up;
+        down_scratch = &workspace->down;
+    }
+
+    std::vector<Input> gathered(group_capacity * hidden);
+    std::vector<float> gathered_scales(group_capacity);
+    std::vector<float> projected(group_capacity * 2 * intermediate);
+    std::vector<float> middle(group_capacity * intermediate);
+    std::vector<float> down(group_capacity * hidden);
+    std::vector<float> route_temp(size_t(chunk) * top_k * hidden);
+    std::vector<float> shared_temp(size_t(chunk) * hidden);
+    std::vector<std::vector<int>> groups(expert_count);
+
+    auto run_expert = [&](const ExpertData& expert, int count) -> int {
+        if ((expert.weight_bits != 4 && expert.weight_bits != 8) ||
+            !expert.gate_up_scale || !expert.down_scale)
+            return RK_NPU_ERR_PARAM;
+        const bool packed = expert.gate_up_packed || expert.down_packed;
+        const PackedBImpl* gu = nullptr;
+        const PackedBImpl* dn = nullptr;
+        if (packed) {
+            if (!expert.gate_up_packed || !expert.down_packed) return RK_NPU_ERR_PARAM;
+            gu = quant_handle(expert.gate_up_packed, 2 * intermediate, hidden, expert.weight_bits);
+            dn = quant_handle(expert.down_packed, hidden, intermediate, expert.weight_bits);
+            if (!gu || !dn) return RK_NPU_ERR_PARAM;
+        }
+
         int rc;
         if constexpr (std::is_same_v<Input, int8_t>) {
-            if (!expert.gate_up || !expert.gate_up_scale ||
-                (expert.weight_bits != 4 && expert.weight_bits != 8) ||
-                uint64_t(hidden) * intermediate * 2 > PTRDIFF_MAX)
-                return RK_NPU_ERR_PARAM;
-            if (expert.weight_bits == 4 && !i4_codes(expert.gate_up, size_t(hidden) * intermediate * 2))
-                return RK_NPU_ERR_PARAM;
+            if (!packed) {
+                if (!expert.gate_up ||
+                    (expert.weight_bits == 4 &&
+                     !i4_codes(expert.gate_up, size_t(hidden) * intermediate * 2)))
+                    return RK_NPU_ERR_PARAM;
+            }
             for (size_t col = 0; col < size_t(intermediate) * 2; ++col)
                 if (!std::isfinite(expert.gate_up_scale[col]) || expert.gate_up_scale[col] <= 0)
                     return RK_NPU_ERR_PARAM;
-            rc = run_gemm<int8_t, uint32_t>(domain, 1, 2 * intermediate, hidden, 1,
-                token, expert.gate_up, projected.data(),
-                [&](uint32_t bits, size_t, size_t col) {
-                    return (float(signed_accumulator(bits)) * row_scales[row]) * expert.gate_up_scale[col];
-                }, TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, &gate_up_scratch);
+            const auto epilogue = [&](uint32_t bits, size_t index, size_t col) {
+                return (float(signed_accumulator(bits)) * gathered_scales[index / (2 * intermediate)]) *
+                       expert.gate_up_scale[col];
+            };
+            if (packed) {
+                const BSource src = quant_source(gu);
+                TileBuffers* scratch = ensure_scratch(gate_up_scratch, tile_m, gu->tile_n, gu->tile_k);
+                rc = run_gemm<int8_t, uint32_t>(domain, count, 2 * intermediate, hidden, 1,
+                    gathered.data(), nullptr, projected.data(), epilogue,
+                    TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, scratch,
+                    false, nullptr, &src, gu->tile_k, tile_m, gu->tile_n);
+            } else {
+                rc = run_gemm<int8_t, uint32_t>(domain, count, 2 * intermediate, hidden, 1,
+                    gathered.data(), expert.gate_up, projected.data(), epilogue,
+                    TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, gate_up_scratch,
+                    false, nullptr, nullptr, 0, tile_m, TileN);
+            }
         } else {
-            rc = run_quant(domain, 1, 2 * intermediate, hidden, expert.weight_bits,
-                           token, expert.gate_up, nullptr, expert.gate_up_scale, projected.data(), true, &gate_up_scratch);
+            if (!packed && !expert.gate_up) return RK_NPU_ERR_PARAM;
+            if (packed) {
+                const BSource src = quant_source(gu);
+                TileBuffers* scratch = ensure_scratch(gate_up_scratch, tile_m, gu->tile_n, gu->tile_k);
+                rc = run_quant(domain, count, 2 * intermediate, hidden, expert.weight_bits,
+                               gathered.data(), nullptr, nullptr, expert.gate_up_scale,
+                               projected.data(), true, scratch, &src, gu->tile_k,
+                               tile_m, gu->tile_n);
+            } else {
+                rc = run_quant(domain, count, 2 * intermediate, hidden, expert.weight_bits,
+                               gathered.data(), expert.gate_up, nullptr,
+                               expert.gate_up_scale, projected.data(), true, gate_up_scratch,
+                               nullptr, 0, tile_m, TileN);
+            }
         }
         if (rc != RK_NPU_OK) return rc;
-        for (int h = 0; h < intermediate; ++h) {
-            const float gate = projected[h];
-            middle[h] = (gate / (1.0f + std::exp(-gate))) * projected[intermediate + h];
+        for (int m = 0; m < count; ++m) {
+            const float* row = projected.data() + size_t(m) * intermediate * 2;
+            float* out = middle.data() + size_t(m) * intermediate;
+            for (int h = 0; h < intermediate; ++h) {
+                const float gate = row[h];
+                out[h] = (gate / (1.0f + std::exp(-gate))) * row[intermediate + h];
+            }
         }
-        rc = run_quant(domain, 1, hidden, intermediate, expert.weight_bits, middle.data(),
-                       expert.down, nullptr, expert.down_scale, down.data(), true, &down_scratch);
-        if (rc != RK_NPU_OK) return rc;
-        for (int d = 0; d < hidden; ++d)
-            output[size_t(row) * hidden + d] += coefficient * down[d];
-        return RK_NPU_OK;
+        if (packed) {
+            const BSource src = quant_source(dn);
+            TileBuffers* scratch = ensure_scratch(down_scratch, tile_m, dn->tile_n, dn->tile_k);
+            rc = run_quant(domain, count, hidden, intermediate, expert.weight_bits,
+                           middle.data(), nullptr, nullptr, expert.down_scale, down.data(),
+                           true, scratch, &src, dn->tile_k, tile_m, dn->tile_n);
+        } else {
+            if (!expert.down) return RK_NPU_ERR_PARAM;
+            rc = run_quant(domain, count, hidden, intermediate, expert.weight_bits,
+                           middle.data(), expert.down, nullptr, expert.down_scale,
+                           down.data(), true, down_scratch, nullptr, 0, tile_m, TileN);
+        }
+        return rc;
     };
-    for (int row = 0; row < rows; ++row) {
-        std::fill_n(output + size_t(row) * hidden, hidden, 0.0f);
-        for (int slot = 0; slot < top_k; ++slot) {
-            const size_t i = size_t(row) * top_k + slot;
-            if (route_weights[i] == 0) continue;
-            const int rc = project_expert(experts[expert_ids[i]], row, route_weights[i]);
+
+    for (int base = 0; base < rows; base += chunk) {
+        const int count = std::min(chunk, rows - base);
+        for (auto& group : groups) group.clear();
+        for (int r = 0; r < count; ++r)
+            for (int slot = 0; slot < top_k; ++slot) {
+                const size_t i = size_t(base + r) * top_k + slot;
+                if (route_weights[i] == 0) continue;
+                groups[expert_ids[i]].push_back(r * top_k + slot);
+            }
+
+        for (int e = 0; e < expert_count; ++e) {
+            const auto& routes = groups[e];
+            if (routes.empty()) continue;
+            for (size_t m = 0; m < routes.size(); ++m) {
+                const int row = routes[m] / top_k;
+                const Input* src = input + size_t(base + row) * hidden;
+                std::copy_n(src, hidden, gathered.data() + m * hidden);
+                if constexpr (std::is_same_v<Input, int8_t>)
+                    gathered_scales[m] = row_scales[base + row];
+            }
+            const int rc = run_expert(experts[e], int(routes.size()));
             if (rc != RK_NPU_OK) return rc;
+            for (size_t m = 0; m < routes.size(); ++m)
+                std::copy_n(down.data() + m * hidden, hidden,
+                            route_temp.data() + size_t(routes[m]) * hidden);
         }
+
         if (shared) {
-            const int rc = project_expert(*shared, row, 1.0f);
+            for (int r = 0; r < count; ++r) {
+                const Input* src = input + size_t(base + r) * hidden;
+                std::copy_n(src, hidden, gathered.data() + size_t(r) * hidden);
+                if constexpr (std::is_same_v<Input, int8_t>)
+                    gathered_scales[r] = row_scales[base + r];
+            }
+            const int rc = run_expert(*shared, count);
             if (rc != RK_NPU_OK) return rc;
+            std::copy_n(down.data(), size_t(count) * hidden, shared_temp.data());
+        }
+
+        for (int r = 0; r < count; ++r) {
+            float* out = output + size_t(base + r) * hidden;
+            std::fill_n(out, hidden, 0.0f);
+            for (int slot = 0; slot < top_k; ++slot) {
+                const float coefficient = route_weights[size_t(base + r) * top_k + slot];
+                if (coefficient == 0) continue;
+                const float* value = route_temp.data() + size_t(r * top_k + slot) * hidden;
+                for (int d = 0; d < hidden; ++d) out[d] += coefficient * value[d];
+            }
+            if (shared) {
+                const float* value = shared_temp.data() + size_t(r) * hidden;
+                for (int d = 0; d < hidden; ++d) out[d] += 1.0f * value[d];
+            }
         }
     }
     return RK_NPU_OK;
 }
 
+template <typename Input, typename Expert>
+int run_moe(rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+            const Input* input, const float* row_scales, int expert_count,
+            const Expert* experts, const Expert* shared, int top_k,
+            const int32_t* expert_ids, const float* route_weights, float* output,
+            rk_npu_rk3562_moe_workspace* workspace) {
+    if (!experts || expert_count <= 0) return RK_NPU_ERR_PARAM;
+    std::vector<ExpertData> converted(expert_count);
+    for (int i = 0; i < expert_count; ++i) converted[i] = make_expert(experts[i]);
+    ExpertData shared_data;
+    if (shared) shared_data = make_expert(*shared);
+    return run_moe_impl(domain, rows, hidden, intermediate, input, row_scales, expert_count,
+                        converted.data(), shared ? &shared_data : nullptr, top_k,
+                        expert_ids, route_weights, output, workspace);
+}
+
 }  // namespace
+
+extern "C" rk_npu_rk3562_moe_workspace* rk_npu_rk3562_moe_workspace_create(
+    rk_npu_iommu_domain* domain, int hidden, int intermediate) {
+    if (!domain || !domain->ctx || hidden <= 0 || intermediate <= 0) return nullptr;
+    return new (std::nothrow) rk_npu_rk3562_moe_workspace(domain, hidden, intermediate);
+}
+
+extern "C" void rk_npu_rk3562_moe_workspace_free(rk_npu_rk3562_moe_workspace* workspace) {
+    delete workspace;
+}
 
 extern "C" int rk_npu_rk3562_moe_f32(
     rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
@@ -1533,7 +1932,7 @@ extern "C" int rk_npu_rk3562_moe_f32(
     const rk_npu_rk3562_expert* shared, int top_k, const int32_t* expert_ids,
     const float* route_weights, float* output) try {
     return run_moe(domain, rows, hidden, intermediate, input, nullptr, expert_count, experts,
-                   shared, top_k, expert_ids, route_weights, output);
+                   shared, top_k, expert_ids, route_weights, output, nullptr);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
@@ -1544,7 +1943,31 @@ extern "C" int rk_npu_rk3562_moe_i8(
     const rk_npu_rk3562_expert* experts, const rk_npu_rk3562_expert* shared,
     int top_k, const int32_t* expert_ids, const float* route_weights, float* output) try {
     return run_moe(domain, rows, hidden, intermediate, input, row_scales, expert_count, experts,
-                   shared, top_k, expert_ids, route_weights, output);
+                   shared, top_k, expert_ids, route_weights, output, nullptr);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_moe_f32_packed(
+    rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+    const float* input, int expert_count, const rk_npu_rk3562_expert_packed* experts,
+    const rk_npu_rk3562_expert_packed* shared, int top_k, const int32_t* expert_ids,
+    const float* route_weights, float* output,
+    rk_npu_rk3562_moe_workspace* workspace) try {
+    return run_moe(domain, rows, hidden, intermediate, input, nullptr, expert_count, experts,
+                   shared, top_k, expert_ids, route_weights, output, workspace);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_moe_i8_packed(
+    rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+    const int8_t* input, const float* row_scales, int expert_count,
+    const rk_npu_rk3562_expert_packed* experts, const rk_npu_rk3562_expert_packed* shared,
+    int top_k, const int32_t* expert_ids, const float* route_weights, float* output,
+    rk_npu_rk3562_moe_workspace* workspace) try {
+    return run_moe(domain, rows, hidden, intermediate, input, row_scales, expert_count, experts,
+                   shared, top_k, expert_ids, route_weights, output, workspace);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }

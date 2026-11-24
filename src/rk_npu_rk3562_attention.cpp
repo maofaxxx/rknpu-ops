@@ -29,12 +29,29 @@ bool finite_half(const uint16_t* data, size_t count) {
 }
 
 
+bool mask_allows(const uint8_t* mask, const rk_npu_rk3562_attention_mask* layout,
+                 size_t head, int t, int s, int queries, int keys) {
+    if (!mask) return true;
+    size_t offset;
+    if (!layout) {
+        offset = size_t(t) * keys + s;
+    } else {
+        const size_t qs = layout->query_stride ? layout->query_stride : size_t(keys);
+        const size_t ks = layout->key_stride ? layout->key_stride : 1;
+        const size_t hs = layout->head_stride ? layout->head_stride : size_t(queries) * keys;
+        offset = (layout->head_broadcast ? 0 : head * hs) +
+                 size_t(t) * qs + size_t(s) * ks;
+    }
+    return mask[offset] != 0;
+}
+
 int attention(
     rk_npu_iommu_domain* domain, int query_heads, int kv_heads, int queries, int keys, int dim, int value_dim,
     const uint16_t* q, const uint16_t* k, const uint16_t* v, float scale, int causal_offset,
     const uint8_t* mask, float* output, const PackedKv* packed_key = nullptr,
     const PackedKv* packed_value = nullptr, int first_head = 0,
-    AttentionScratch* scratch = nullptr) {
+    AttentionScratch* scratch = nullptr,
+    const rk_npu_rk3562_attention_mask* mask_layout = nullptr) {
     const bool resident = packed_key && packed_value;
     if (query_heads <= 0 || kv_heads <= 0 || query_heads % kv_heads || queries <= 0 ||
         keys <= 0 || dim <= 0 || value_dim <= 0 || !domain || !q || (!resident && (!k || !v)) || !output ||
@@ -83,7 +100,7 @@ int attention(
                 float max_score = -std::numeric_limits<float>::infinity();
                 for (int s = 0; s < keys; ++s) {
                     if ((causal_offset >= 0 && s > int64_t(causal_offset) + t) ||
-                        (mask && !mask[size_t(t) * keys + s])) {
+                        (mask && !mask_allows(mask, mask_layout, head, t, s, queries, keys))) {
                         row[s] = -std::numeric_limits<float>::infinity();
                         continue;
                     }
@@ -151,6 +168,36 @@ extern "C" int rk_npu_rk3562_attention_f16(
     const uint8_t* mask, float* output) try {
     return attention(domain, query_heads, kv_heads, queries, keys, dim, dim,
                      q, k, v, scale, causal_offset, mask, output);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_attention_f16_ex(
+    rk_npu_iommu_domain* domain, int query_heads, int kv_heads, int queries, int keys, int dim,
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, float scale, int causal_offset,
+    const uint8_t* mask, const rk_npu_rk3562_attention_mask* mask_layout,
+    float* output) try {
+    return attention(domain, query_heads, kv_heads, queries, keys, dim, dim,
+                     q, k, v, scale, causal_offset, mask, output,
+                     nullptr, nullptr, 0, nullptr, mask_layout);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_attention_f16_half(
+    rk_npu_iommu_domain* domain, int query_heads, int kv_heads, int queries, int keys, int dim,
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, float scale, int causal_offset,
+    const uint8_t* mask, uint16_t* output) try {
+    if (query_heads <= 0 || queries <= 0 || dim <= 0 || !output ||
+        uint64_t(query_heads) * queries > PTRDIFF_MAX / sizeof(float) / dim)
+        return RK_NPU_ERR_PARAM;
+    std::vector<float> values(size_t(query_heads) * queries * dim);
+    const int rc = attention(domain, query_heads, kv_heads, queries, keys, dim, dim,
+                             q, k, v, scale, causal_offset, mask, values.data());
+    if (rc != RK_NPU_OK) return rc;
+    for (size_t i = 0; i < values.size(); ++i)
+        output[i] = rknpu2_matmul_open::bits::float_to_half(values[i]);
+    return RK_NPU_OK;
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
