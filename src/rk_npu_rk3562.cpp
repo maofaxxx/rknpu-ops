@@ -17,8 +17,8 @@
 
 namespace {
 
-constexpr size_t TileM = 16;
-constexpr size_t TileN = rknpu2_matmul_open::rk3562::KvTile;
+constexpr size_t TileM = 256;
+constexpr size_t TileN = 128;
 constexpr size_t TileK = rknpu2_matmul_open::rk3562::KvTile;
 constexpr size_t Tf32TileK = 16;
 constexpr size_t HalfSurfaceChannels = 8;
@@ -78,8 +78,11 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
     const size_t weight_offset = operand_offset + FusionOperandBytes;
     const size_t weight_bytes = TileN * k_bytes;
     const uint32_t k_blocks = uint32_t(std::max<size_t>(1, k_bytes / 64));
-    const uint32_t cbuf_banks = k_blocks == 64 || (!floating && k_blocks == 128) ? 4 :
-                                k_blocks >= 32 ? 6 : 7;
+    uint32_t cbuf_banks = k_blocks == 64 || (!floating && k_blocks == 128) ? 4 :
+                          k_blocks >= 32 ? 6 : 7;
+    const size_t tile_bytes = TileM * k_bytes + TileN * k_bytes;
+    const uint32_t need_banks = uint32_t((tile_bytes + 32767) / 32768);
+    if (need_banks > cbuf_banks) cbuf_banks = std::min<uint32_t>(11, need_banks);
     const uint32_t line_grains = 512 / k_blocks;
     const uint32_t mode = static_cast<uint32_t>(precision);
     buffers.a_stride = standalone_add ? 2 * FusionOperandBytes :
@@ -111,11 +114,11 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x0201, 0x1018, 0x00180000 | (cbuf_banks << 8) | cbuf_banks),
         E(0x0201, 0x101c, weight_bytes),
         E(0x0201, 0x1020, 0x20000000 | k_bytes),
-        E(0x0201, 0x1024, 0x01010020),
+        E(0x0201, 0x1024, 0x01010000 | uint32_t(TileN)),
         E(0x0201, 0x1028, tile_k),
-        E(0x0201, 0x102c, 0x00010010),
+        E(0x0201, 0x102c, 0x00010000 | uint32_t(TileM)),
         E(0x0201, 0x1030, 0x00000001),
-        E(0x0201, 0x1034, 0x00000010),
+        E(0x0201, 0x1034, uint32_t(TileM)),
         E(0x0201, 0x1038, 0x00000008),
         E(0x0201, 0x103c, k_blocks << 16),
         E(0x0201, 0x1040, cbuf_banks << 25),
@@ -132,15 +135,15 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x0201, 0x106c, 0x00000020),
         E(0x0201, 0x1070, 0x00000000),
         E(0x0201, 0x1074, 0x00000000),
-        E(0x0201, 0x1078, 0x00010010),
+        E(0x0201, 0x1078, 0x00010000 | uint32_t(TileM)),
         E(0x0201, 0x107c, tile_k),
         E(0x0201, 0x1080, 0x00000000),
         E(0x0201, 0x1084, 0x00000000),
         E(0x0201, InputAddressReg, uint32_t(buffers.a.dma_addr)),
-        E(0x0201, 0x108c, 0x000f400f),
+        E(0x0201, 0x108c, (uint32_t(TileM-1) << 16) | 0x400f),
         E(0x0201, 0x1090, k_bytes / 16),
         E(0x0201, 0x1094, 0x00000001),
-        E(0x0201, 0x1098, 0x00000010),
+        E(0x0201, 0x1098, uint32_t(TileM)),
         E(0x0201, 0x1100, 0x00000000),
         E(0x0201, 0x1104, 0x00000000),
         E(0x0201, WeightAddressReg, uint32_t(weight_dma)),
@@ -149,8 +152,8 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x0201, 0x118c, 0x00000000),
         // Accumulator output geometry.
         E(0x0801, 0x3018, floating ? mode << 8 : 0x00000001),
-        E(0x0801, 0x301c, 0x000f0000),
-        E(0x0801, 0x3020, 0x0000001f),
+        E(0x0801, 0x301c, uint32_t(TileM-1) << 16),
+        E(0x0801, 0x3020, uint32_t(TileN-1)),
         E(0x0801, 0x3024, 0x00000000),
         // DPU output and elementwise configuration.
         E(0x1001, 0x400c, standalone_add ? 0x000001e5 : 0x000001e4),
@@ -159,11 +162,11 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x1001, OutputAddressReg, uint32_t(buffers.c.dma_addr)),
         E(0x1001, 0x401c, half_output ? 0x10 : 1),
         E(0x1001, 0x4020, 0x00000000),
-        E(0x1001, 0x4024, 0x0000000f),
-        E(0x1001, 0x4028, half_output ? 0 : 7),
-        E(0x1001, 0x402c, 0x0000001f),
-        E(0x1001, 0x4030, floating ? 0x001f0001 : 0x001f0003),
-        E(0x1001, 0x4034, 0x000f0000),
+        E(0x1001, 0x4024, uint32_t(TileM-1)),
+        E(0x1001, 0x4028, half_output ? 0 : uint32_t(TileN/4 - 1)),
+        E(0x1001, 0x402c, uint32_t(TileN-1)),
+        E(0x1001, 0x4030, floating ? (uint32_t(TileN-1) << 16) | 1 : (uint32_t(TileN-1) << 16) | 3),
+        E(0x1001, 0x4034, uint32_t(TileM-1) << 16),
         E(0x1001, 0x4038, gelu ? 0x00100092 : floating ? 0x00000053 : 0x00020040),
         E(0x1001, 0x403c, 0x00000000),
         E(0x1001, 0x4040, 0x00000000),
@@ -518,7 +521,12 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
         uint64_t(M) * N > PTRDIFF_MAX / sizeof(*c) / batches)
         return RK_NPU_ERR_PARAM;
 
-    const size_t tile_k = reduction_tile(K, precision);
+    const size_t element_size = precision == TilePrecision::TF32 ? sizeof(float) :
+                                precision == TilePrecision::INT8 ? sizeof(int8_t) : sizeof(uint16_t);
+    size_t tile_k = reduction_tile(K, precision);
+    const size_t max_tile_k = (192 * 1024) / ((TileM + TileN) * element_size);
+    if (tile_k > max_tile_k) tile_k = max_tile_k;
+    if (tile_k < 1) tile_k = 1;
     const size_t weight_tile_n = precision == TilePrecision::INT8 ? 16 : 8;
     const size_t weight_tile_k = precision == TilePrecision::TF32 ? Tf32TileK : TileK;
     const size_t k_tiles = (size_t(K) + tile_k - 1) / tile_k;
@@ -528,8 +536,23 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
     TileBuffers local{domain->ctx};
     auto& buffers = scratch ? *scratch : local;
     // Scratch users can vary M/N/batch between calls. Keep their full chain.
-    const size_t slots = scratch ? ChainSlots : std::min(ChainSlots,
+    size_t slots = scratch ? ChainSlots : std::min(ChainSlots,
         std::min(per_matrix, ChainSlots) * std::min(k_tiles, ChainSlots) * std::min(size_t(batches), ChainSlots));
+    {
+        const size_t k_bytes = tile_k * element_size;
+        const size_t operand_offset = TileM * k_bytes;
+        const size_t weight_offset = operand_offset + FusionOperandBytes;
+        const size_t weight_bytes = TileN * k_bytes;
+        const size_t a_bytes = (op != RK_NPU_FUSE_NONE) ? weight_offset + weight_bytes :
+                               operand_offset + (gelu_bias ? GeluBiasBytes : 0);
+        const size_t b_bytes = (op != RK_NPU_FUSE_NONE) ? 0 : weight_bytes;
+        const size_t c_bytes = TileM * TileN * sizeof(float);
+        constexpr size_t max_dma_bytes = 512 * 1024;
+        if (a_bytes) slots = std::min(slots, max_dma_bytes / a_bytes);
+        if (b_bytes) slots = std::min(slots, max_dma_bytes / b_bytes);
+        if (c_bytes) slots = std::min(slots, max_dma_bytes / c_bytes);
+        if (slots < 1) slots = 1;
+    }
     if (!buffers.commands.handle) {
         const int prepared = prepare_tile(domain, buffers, precision, tile_k, false, HalfOutput, op, slots, false, gelu_bias != nullptr);
         if (prepared != RK_NPU_OK) return prepared;
