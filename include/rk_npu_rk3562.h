@@ -110,22 +110,29 @@ int rk_npu_rk3562_attention_f16(rk_npu_iommu_domain* domain, int query_heads, in
                                int causal_offset, const uint8_t* mask, float* output);
 
 /* FP16 GEMM plan for repeated calls with a fixed weight.  The plan keeps the
- * CNA command templates, A/C buffers and a CNA-packed copy of B resident, so
- * run() only packs the activation and patches addresses.  B is K x N FP16
- * row-major; C is M x N FP32.  M passed to run() must not exceed the M given
- * to create().  Packed B must fit one 512 KiB DMA buffer, otherwise create()
- * returns NULL and the caller should use the one-shot entry point.  RK3562
- * has one NPU core, so the plan is single-core and not thread-safe; serialize
- * run() calls per plan.
+ * CNA command templates and A/C buffers; the packed-B handle owns a
+ * CNA-packed copy of B.  B is K x N FP16 row-major; C is M x N FP32.  M
+ * passed to run() must not exceed the M given to create().  A packed-B
+ * handle may own several GEM segments, each at most segment_bytes (512 KiB
+ * by default), and maps (N tile, K tile) to the right segment; run_packed()
+ * consumes the handle unchanged.  packed_b_mem() returns the first segment
+ * for single-segment device access; use packed_b_segment()/segment_count()
+ * for multi-segment introspection.  RK3562 has one NPU core, so the plan is
+ * single-core and not thread-safe; serialize run() calls per plan.
  */
 typedef struct rk_npu_rk3562_packed_b rk_npu_rk3562_packed_b;
 rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create(
     rk_npu_iommu_domain* domain, int N, int K);
 rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_ex(
     rk_npu_iommu_domain* domain, int N, int K, int k_tile);
+rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_seg(
+    rk_npu_iommu_domain* domain, int N, int K, int k_tile, size_t segment_bytes);
 int rk_npu_rk3562_packed_b_upload(rk_npu_rk3562_packed_b* packed_b,
                                   const uint16_t* b);
 const rk_npu_mem* rk_npu_rk3562_packed_b_mem(const rk_npu_rk3562_packed_b* packed_b);
+size_t rk_npu_rk3562_packed_b_segment_count(const rk_npu_rk3562_packed_b* packed_b);
+const rk_npu_mem* rk_npu_rk3562_packed_b_segment(
+    const rk_npu_rk3562_packed_b* packed_b, size_t index);
 void rk_npu_rk3562_packed_b_free(rk_npu_rk3562_packed_b* packed_b);
 
 /* K policy for FP16 on the 256x128 path.  k_tile=0 selects the largest

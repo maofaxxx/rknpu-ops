@@ -14,6 +14,7 @@
 #include <memory>
 #include <new>
 #include <type_traits>
+#include <vector>
 
 namespace {
 
@@ -551,13 +552,31 @@ size_t half_surface_offset(size_t row, size_t col) {
     return (col / HalfSurfaceChannels * TileM + row) * HalfSurfaceChannels + col % HalfSurfaceChannels;
 }
 
+// Packed-B address source: maps (N tile, K tile) to a DMA address across one
+// or more GEM segments.  A single caller-owned device buffer is represented as
+// one segment with tiles_per_segment = n_tiles*k_tiles.
+struct BSource {
+    const rk_npu_mem* segments;
+    size_t segment_count;
+    size_t tiles_per_segment;
+    size_t tile_bytes;
+    size_t k_tiles;
+
+    uint64_t dma(size_t nt, size_t kt) const {
+        const size_t tile = nt * k_tiles + kt;
+        const size_t seg = tile / tiles_per_segment;
+        const size_t off = (tile % tiles_per_segment) * tile_bytes;
+        return segments[seg].dma_addr + off;
+    }
+};
+
 template <typename Input, typename Accumulator, bool HalfOutput = false, typename Output, typename Epilogue>
 int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
              const Input* a, const Input* b, Output* c, Epilogue epilogue,
              TilePrecision precision = std::is_same_v<Input, uint16_t> ? TilePrecision::FP16 : TilePrecision::INT8,
              rk_npu_fuse_op op = RK_NPU_FUSE_NONE, const uint16_t* operand = nullptr,
              TileBuffers* scratch = nullptr, bool transpose_b = false, const float* gelu_bias = nullptr,
-             const rk_npu_mem* resident_b = nullptr, size_t k_tile_override = 0) {
+             const BSource* resident_b = nullptr, size_t k_tile_override = 0) {
     if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 || !a || (!b && !resident_b) || !c)
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
@@ -682,11 +701,9 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                     } else {
                         const size_t nt = n / TileN;
                         const size_t kt = k / tile_k;
-                        const size_t b_bytes = size_t(TileN) * tile_k * element_size;
-                        const size_t b_off = (nt * k_tiles + kt) * b_bytes;
                         auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
                         words[count * buffers.command_stride + buffers.weight_word] =
-                            E(0x0201, WeightAddressReg, uint32_t(resident_b->dma_addr + b_off));
+                            E(0x0201, WeightAddressReg, uint32_t(resident_b->dma(nt, kt)));
                     }
                     if (!resident_b && !operand) {
                         auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
@@ -735,12 +752,14 @@ struct PackedBImpl {
     rk_npu_iommu_domain* domain;
     int N = 0, K = 0;
     size_t tile_k = 0, n_tiles = 0, k_tiles = 0;
-    rk_npu_mem mem{};
+    size_t tile_bytes = 0, tiles_per_segment = 0;
+    std::vector<rk_npu_mem> segments;
     bool uploaded = false;
 
     explicit PackedBImpl(rk_npu_iommu_domain* d) : domain(d) {}
     ~PackedBImpl() {
-        if (mem.handle) rk_npu_mem_free(domain->ctx, &mem);
+        for (auto& segment : segments)
+            if (segment.handle) rk_npu_mem_free(domain->ctx, &segment);
     }
 };
 
@@ -770,8 +789,9 @@ extern "C" int rk_npu_rk3562_f16f16f32(
 }
 
 rk_npu_rk3562_packed_b* packed_b_create_impl(
-    rk_npu_iommu_domain* domain, int N, int K, size_t tile_k) {
+    rk_npu_iommu_domain* domain, int N, int K, size_t tile_k, size_t segment_bytes) {
     if (!domain || !domain->ctx || N <= 0 || K <= 0 || tile_k == 0) return nullptr;
+    if (segment_bytes == 0) segment_bytes = 512 * 1024;
     auto* p = new (std::nothrow) PackedBImpl(domain);
     if (!p) return nullptr;
     p->N = N; p->K = K;
@@ -779,12 +799,20 @@ rk_npu_rk3562_packed_b* packed_b_create_impl(
     p->n_tiles = (size_t(N) + TileN - 1) / TileN;
     p->k_tiles = (size_t(K) + tile_k - 1) / tile_k;
     const size_t element_size = k_element_size(TilePrecision::FP16);
-    const size_t bytes = p->n_tiles * p->k_tiles * TileN * tile_k * element_size;
-    constexpr size_t max_dma_bytes = 512 * 1024;
-    if (bytes == 0 || bytes > max_dma_bytes ||
-        rk_npu_mem_alloc(domain, bytes, RK_NPU_MEM_DATA_DEFAULT, &p->mem) != RK_NPU_OK) {
-        delete p;
-        return nullptr;
+    p->tile_bytes = size_t(TileN) * tile_k * element_size;
+    p->tiles_per_segment = p->tile_bytes ? segment_bytes / p->tile_bytes : 0;
+    if (p->tile_bytes == 0 || p->tiles_per_segment == 0) { delete p; return nullptr; }
+    const size_t total_tiles = p->n_tiles * p->k_tiles;
+    const size_t segment_count = (total_tiles + p->tiles_per_segment - 1) / p->tiles_per_segment;
+    p->segments.resize(segment_count, rk_npu_mem{});
+    for (size_t i = 0; i < segment_count; ++i) {
+        const size_t tiles_here = std::min(p->tiles_per_segment,
+                                           total_tiles - i * p->tiles_per_segment);
+        const size_t bytes = tiles_here * p->tile_bytes;
+        if (rk_npu_mem_alloc(domain, bytes, RK_NPU_MEM_DATA_DEFAULT, &p->segments[i]) != RK_NPU_OK) {
+            delete p;
+            return nullptr;
+        }
     }
     auto* handle = new (std::nothrow) rk_npu_rk3562_packed_b{};
     if (!handle) { delete p; return nullptr; }
@@ -796,14 +824,21 @@ extern "C" rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create(
     rk_npu_iommu_domain* domain, int N, int K) {
     const size_t tile_k = resolve_k_tile(K, 0, 0, TilePrecision::FP16);
     if (!tile_k) return nullptr;
-    return packed_b_create_impl(domain, N, K, tile_k);
+    return packed_b_create_impl(domain, N, K, tile_k, 512 * 1024);
 }
 
 extern "C" rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_ex(
     rk_npu_iommu_domain* domain, int N, int K, int k_tile) {
     const size_t tile_k = resolve_k_tile(K, k_tile, 0, TilePrecision::FP16);
     if (!tile_k) return nullptr;
-    return packed_b_create_impl(domain, N, K, tile_k);
+    return packed_b_create_impl(domain, N, K, tile_k, 512 * 1024);
+}
+
+extern "C" rk_npu_rk3562_packed_b* rk_npu_rk3562_packed_b_create_seg(
+    rk_npu_iommu_domain* domain, int N, int K, int k_tile, size_t segment_bytes) {
+    const size_t tile_k = resolve_k_tile(K, k_tile, 0, TilePrecision::FP16);
+    if (!tile_k) return nullptr;
+    return packed_b_create_impl(domain, N, K, tile_k, segment_bytes);
 }
 
 extern "C" int rk_npu_rk3562_packed_b_upload(
@@ -812,10 +847,13 @@ extern "C" int rk_npu_rk3562_packed_b_upload(
     auto* p = static_cast<PackedBImpl*>(packed_b->impl);
     const size_t weight_tile_n = 8;
     const size_t weight_tile_k = TileK;
-    auto* base = static_cast<uint16_t*>(p->mem.vaddr);
     for (size_t nt = 0; nt < p->n_tiles; ++nt) {
         for (size_t kt = 0; kt < p->k_tiles; ++kt) {
-            auto* tile = base + (nt * p->k_tiles + kt) * TileN * p->tile_k;
+            const size_t tile_index = nt * p->k_tiles + kt;
+            const size_t seg = tile_index / p->tiles_per_segment;
+            const size_t off = (tile_index % p->tiles_per_segment) * p->tile_bytes;
+            auto* tile = reinterpret_cast<uint16_t*>(
+                static_cast<char*>(p->segments[seg].vaddr) + off);
             std::fill_n(tile, TileN * p->tile_k, uint16_t(0));
             for (size_t start = 0; start < p->tile_k; start += weight_tile_k) {
                 const size_t span = std::min(weight_tile_k, p->tile_k - start);
@@ -834,9 +872,12 @@ extern "C" int rk_npu_rk3562_packed_b_upload(
             }
         }
     }
-    const int rc = rk_npu_mem_sync(p->domain->ctx, &p->mem, RK_NPU_SYNC_TO_DEVICE);
-    if (rc == RK_NPU_OK) p->uploaded = true;
-    return rc;
+    for (auto& segment : p->segments) {
+        const int rc = rk_npu_mem_sync(p->domain->ctx, &segment, RK_NPU_SYNC_TO_DEVICE);
+        if (rc != RK_NPU_OK) return rc;
+    }
+    p->uploaded = true;
+    return RK_NPU_OK;
 }
 
 extern "C" void rk_npu_rk3562_packed_b_free(rk_npu_rk3562_packed_b* packed_b) {
@@ -848,7 +889,21 @@ extern "C" void rk_npu_rk3562_packed_b_free(rk_npu_rk3562_packed_b* packed_b) {
 extern "C" const rk_npu_mem* rk_npu_rk3562_packed_b_mem(
     const rk_npu_rk3562_packed_b* packed_b) {
     if (!packed_b || !packed_b->impl) return nullptr;
-    return &static_cast<const PackedBImpl*>(packed_b->impl)->mem;
+    const auto* p = static_cast<const PackedBImpl*>(packed_b->impl);
+    return p->segments.empty() ? nullptr : &p->segments[0];
+}
+
+extern "C" size_t rk_npu_rk3562_packed_b_segment_count(
+    const rk_npu_rk3562_packed_b* packed_b) {
+    if (!packed_b || !packed_b->impl) return 0;
+    return static_cast<const PackedBImpl*>(packed_b->impl)->segments.size();
+}
+
+extern "C" const rk_npu_mem* rk_npu_rk3562_packed_b_segment(
+    const rk_npu_rk3562_packed_b* packed_b, size_t index) {
+    if (!packed_b || !packed_b->impl) return nullptr;
+    const auto* p = static_cast<const PackedBImpl*>(packed_b->impl);
+    return index < p->segments.size() ? &p->segments[index] : nullptr;
 }
 
 rk_npu_rk3562_gemm_plan* plan_create_impl(
@@ -917,13 +972,16 @@ extern "C" int rk_npu_rk3562_gemm_run_packed(
         return RK_NPU_ERR_PARAM;
     auto* p = static_cast<PlanImpl*>(plan->impl);
     const auto* pb = static_cast<const PackedBImpl*>(packed_b->impl);
-    if (!pb->uploaded || pb->N != p->N || pb->K != p->K || pb->tile_k != p->tile_k)
+    if (!pb->uploaded || pb->N != p->N || pb->K != p->K || pb->tile_k != p->tile_k ||
+        pb->segments.empty() || pb->tiles_per_segment == 0 || pb->tile_bytes == 0)
         return RK_NPU_ERR_PARAM;
     if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
+    BSource src{pb->segments.data(), pb->segments.size(), pb->tiles_per_segment,
+                pb->tile_bytes, pb->k_tiles};
     return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a,
-        reinterpret_cast<const uint16_t*>(pb->mem.vaddr), c,
+        reinterpret_cast<const uint16_t*>(pb->segments[0].vaddr), c,
         [](float value, size_t, size_t) { return value; },
-        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &pb->mem, p->tile_k);
+        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &src, p->tile_k);
 }
 
 extern "C" int rk_npu_rk3562_gemm_run_device_b(
@@ -932,12 +990,14 @@ extern "C" int rk_npu_rk3562_gemm_run_device_b(
     if (!plan || !plan->impl || !a || !b || !c) return RK_NPU_ERR_PARAM;
     auto* p = static_cast<PlanImpl*>(plan->impl);
     if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
-    const size_t bytes = p->n_tiles * p->k_tiles * TileN * p->tile_k * sizeof(uint16_t);
-    if (b->size < bytes) return RK_NPU_ERR_PARAM;
+    const size_t tile_bytes = size_t(TileN) * p->tile_k * sizeof(uint16_t);
+    const size_t total_tiles = p->n_tiles * p->k_tiles;
+    if (b->size < total_tiles * tile_bytes) return RK_NPU_ERR_PARAM;
+    BSource src{b, 1, total_tiles, tile_bytes, p->k_tiles};
     return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, 1, a,
         reinterpret_cast<const uint16_t*>(b->vaddr), c,
         [](float value, size_t, size_t) { return value; },
-        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, b, p->tile_k);
+        TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers, false, nullptr, &src, p->tile_k);
 }
 
 extern "C" int rk_npu_rk3562_gemm_plan_pack_b(
