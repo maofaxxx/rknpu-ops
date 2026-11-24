@@ -19,7 +19,7 @@
 #include <map>
 #include <omp.h>
 #include <ostream>
-#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include <vector>
 #if defined(__aarch64__)
@@ -273,7 +273,7 @@ struct CpuScope {
         {
             auto& set = saved[omp_get_thread_num()];
             CPU_ZERO(&set);
-            pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
+            sched_getaffinity(0, sizeof(set), &set);
         }
         tune::pin_openmp_team(mask, threads);
         tune::set_thread_cpu_mask(mask);
@@ -282,7 +282,7 @@ struct CpuScope {
 #pragma omp parallel num_threads(threads)
         {
             auto& set = saved[omp_get_thread_num()];
-            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+            sched_setaffinity(0, sizeof(set), &set);
         }
         omp_set_num_threads(old_threads);
         omp_set_dynamic(old_dynamic);

@@ -1,0 +1,234 @@
+#ifndef RK_NPU_RK3562_H
+#define RK_NPU_RK3562_H
+
+#include "rk_npu_matmul_f16.h"
+#include "rk_npu_gdn.h"
+#include "rk_npu_w4a4_linear.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Single-core RK3562 INT8 GEMM, available with RK_NPU_SOC=rk3562.
+ * A is M x K, B is K x N and C is M x N. All matrices are row-major
+ * and must not overlap. Domain 0 is required. On error C may be partial.
+ * Partial K tiles accumulate modulo 2^32.
+ */
+int rk_npu_rk3562_i8i8i32(rk_npu_iommu_domain* domain, int M, int N, int K,
+                          const int8_t* A, const int8_t* B, int32_t* C);
+
+
+/* Batch-major compact INT8 inputs, FP32 output. Conversion runs on the CPU. */
+int rk_npu_rk3562_i8i8f32(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+                         const int8_t* A, const int8_t* B, float* C);
+
+/* Batch-major compact FP16 bit patterns, FP32 output. A and B may have distinct
+ * values for every batch. Partial K tiles are accumulated in FP32 on the CPU.
+ */
+int rk_npu_rk3562_f16f16f32(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+                           const uint16_t* A, const uint16_t* B, float* C);
+
+
+/* Batch-major BF16 bit patterns, native BF16 NPU products. Partial K tiles
+ * are accumulated in FP32 on CPU. BF16 output rounds once after accumulation.
+ */
+int rk_npu_rk3562_bf16bf16f32(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+                             const uint16_t* A, const uint16_t* B, float* C);
+int rk_npu_rk3562_bf16bf16bf16(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+                              const uint16_t* A, const uint16_t* B, uint16_t* C);
+
+/* FP32 containers with the low 13 fraction bits truncated by the RK3562
+ * NPU on input. Output and cross-tile accumulation use FP32.
+ */
+int rk_npu_rk3562_tf32tf32f32(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+                             const float* A, const float* B, float* C);
+/* For K <= 4096, the NPU applies optional multiply/add and writes FP16 directly.
+ * For larger K, the CPU accumulates FP32 partials and applies the epilogue.
+ * For a fused operation, operand has the same shape and layout as C.
+ */
+int rk_npu_rk3562_f16f16f16(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+                           const uint16_t* A, const uint16_t* B, rk_npu_fuse_op op,
+                           const uint16_t* operand, uint16_t* C);
+
+/* FP16 GEMM, followed by per-column FP32 bias and tanh GELU on the CPU. */
+int rk_npu_rk3562_f16_gelu(rk_npu_iommu_domain* domain, int M, int N, int K,
+                         const uint16_t* A, const uint16_t* B, const float* bias, uint16_t* C);
+
+/* Signed INT4 codes [-8,7], one code per input byte, exact accumulation using
+ * the INT8 NPU kernel. Partial K tiles accumulate modulo 2^32.
+ */
+int rk_npu_rk3562_i4i4i32(rk_npu_iommu_domain* domain, int M, int N, int K,
+                          const int8_t* A, const int8_t* B, int32_t* C);
+
+/* W8A8 (weight_bits=8) or W4A8 (weight_bits=4), one signed code per weight byte.
+ * CPU per-row quantization and per-column dequantization wrap the INT8 GEMM.
+ * A_scale[M] may be NULL to compute dynamic scales. B_scale[N] is required.
+ * A and both scale arrays must be finite; scales must be positive.
+ */
+int rk_npu_rk3562_quant_f32(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+                           const float* A, const int8_t* B, const float* A_scale,
+                           const float* B_scale, float* C);
+int rk_npu_rk3562_quant_f16(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+                           const uint16_t* A, const int8_t* B, const float* A_scale,
+                           const float* B_scale, uint16_t* C);
+
+/* W4A8 gate/up and down projections use INT8 NPU GEMM. SiLU and multiplication
+ * run on CPU. gate_up[K,2H] stores H gate columns then H up columns.
+ * Down[H,N] is row-major. Scales are per weight column.
+ */
+int rk_npu_rk3562_w4a8_swiglu(rk_npu_iommu_domain* domain, int M, int H, int K,
+                             const float* A, const int8_t* gate_up,
+                             const float* gate_up_scale, float* middle);
+int rk_npu_rk3562_w4a8_ffn(rk_npu_iommu_domain* domain, int M, int N, int K, int H,
+                          const float* A, const int8_t* gate_up, const float* gate_up_scale,
+                          const int8_t* down, const float* down_scale, float* C);
+
+/* One batch of compact [head,token,dim] FP16 GQA/MHA/MQA, FP32 output.
+ * Both matmuls run on the NPU. Softmax is CPU FP32; probabilities round to
+ * FP16 before the value matmul. scale=0 selects 1/sqrt(dim).
+ * causal_offset=-1 disables causal masking; otherwise query t sees keys
+ * through causal_offset+t. Optional mask[queries,keys] is shared by all heads.
+ * Fully masked queries produce zero. This entry point takes the full K/V.
+ */
+int rk_npu_rk3562_attention_f16(rk_npu_iommu_domain* domain, int query_heads, int kv_heads,
+                               int queries, int keys, int dim, const uint16_t* Q,
+                               const uint16_t* K, const uint16_t* V, float scale,
+                               int causal_offset, const uint8_t* mask, float* output);
+
+typedef struct {
+    int weight_bits; /* 4 or 8 */
+    const int8_t* gate_up; /* [hidden,2*intermediate], gate columns precede up */
+    const float* gate_up_scale;
+    const int8_t* down; /* [intermediate,hidden] */
+    const float* down_scale;
+} rk_npu_rk3562_expert;
+
+/* Compact FP32 MoE. Routes are [rows,top_k], duplicates are accumulated and
+ * zero-coefficient routes are skipped. An optional shared expert has weight 1.
+ * Expert projections use the INT8 NPU; quantization, SwiGLU and routing use CPU.
+ */
+int rk_npu_rk3562_moe_f32(rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+                          const float* input, int expert_count, const rk_npu_rk3562_expert* experts,
+                          const rk_npu_rk3562_expert* shared, int top_k, const int32_t* expert_ids,
+                          const float* route_weights, float* output);
+
+/* FlatQuant FP16 or FP32 I/O, optional FP16 left^T @ X @ right transform, INT4 codes
+ * multiplied by the INT8 NPU. CPU clips, quantizes and applies the scales.
+ */
+int rk_npu_rk3562_flatquant_f32(rk_npu_iommu_domain* domain, int M, int N, int K,
+                               const float* A, const int8_t* B, const float* weight_scale,
+                               const rk_npu_w4a4_transform* transform, float* C);
+
+int rk_npu_rk3562_flatquant_f16(rk_npu_iommu_domain* domain, int M, int N, int K,
+                               const uint16_t* A, const int8_t* B, const float* weight_scale,
+                               const rk_npu_w4a4_transform* transform, uint16_t* C);
+
+/* Compact M x D FP16. CPU adds and rounds residual; NPU computes squared
+ * sums; CPU normalizes and applies gamma[D]. Buffers must not overlap.
+ */
+int rk_npu_rk3562_add_rmsnorm_f16(rk_npu_iommu_domain* domain, int M, int D, float eps,
+                                 const uint16_t* input, const uint16_t* residual,
+                                 const uint16_t* gamma, uint16_t* sum, uint16_t* norm);
+
+/* Expanded Ling3 Tiny MLA without a persistent cache. Q[queries,16,192],
+ * latent[keys,512], rope_key[keys,64], kv_b[16,256,512], output[queries,16,128].
+ * gate[queries,16] is optional. Causal and boolean masking match Attention.
+ */
+int rk_npu_rk3562_mla_expanded_f16(rk_npu_iommu_domain* domain, int queries, int keys,
+                                  const uint16_t* Q, const uint16_t* latent,
+                                  const uint16_t* rope_key, const uint16_t* kv_b,
+                                  const float* gate, int causal_offset,
+                                  const uint8_t* mask, float* output);
+
+/* Absorbed Ling3 Tiny MLA with the same host tensor layout as the expanded
+ * entry point. The caller supplies the full latent and RoPE key tensors.
+ */
+int rk_npu_rk3562_mla_absorbed_f16(rk_npu_iommu_domain* domain, int queries, int keys,
+                                  const uint16_t* Q, const uint16_t* latent,
+                                  const uint16_t* rope_key, const uint16_t* kv_b,
+                                  const float* gate, int causal_offset,
+                                  const uint8_t* mask, float* output);
+
+/* Prequantized INT8 activations. row_scales[rows] must be finite and positive.
+ * Gate/up consumes the supplied signed codes directly; down still requantizes
+ * the intermediate. Routing and shared-expert semantics match moe_f32.
+ */
+int rk_npu_rk3562_moe_i8(rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+                        const int8_t* input, const float* row_scales, int expert_count,
+                        const rk_npu_rk3562_expert* experts, const rk_npu_rk3562_expert* shared,
+                        int top_k, const int32_t* expert_ids, const float* route_weights, float* output);
+
+/* FP16 caches grow as needed up to the caller-provided capacity. The NPU reads
+ * packed K/V directly. Append writes only new tokens and synchronizes their
+ * affected 32-token blocks. Cache operations are serialized.
+ * The cache retains its domain; the context must outlive the cache. Do not
+ * free a cache while another call is using it. load replaces the prefix;
+ * loading zero tokens clears it. truncate only changes the logical length.
+ * Invalid inputs leave the cache usable. After a failed cache sync, reload
+ * before reuse. Masks use [queries,current_length].
+ */
+typedef struct rk_npu_rk3562_kv_cache rk_npu_rk3562_kv_cache;
+rk_npu_rk3562_kv_cache* rk_npu_rk3562_kv_cache_create(
+    rk_npu_iommu_domain* domain, int capacity, int kv_heads, int dim);
+void rk_npu_rk3562_kv_cache_free(rk_npu_rk3562_kv_cache* cache);
+/* Each input block is compact [kv_heads,tokens,dim]. */
+int rk_npu_rk3562_kv_cache_load(rk_npu_rk3562_kv_cache* cache, int tokens,
+                               const uint16_t* K, const uint16_t* V);
+int rk_npu_rk3562_kv_cache_append(rk_npu_rk3562_kv_cache* cache, int tokens,
+                                 const uint16_t* K, const uint16_t* V);
+int rk_npu_rk3562_kv_cache_truncate(rk_npu_rk3562_kv_cache* cache, int length);
+int rk_npu_rk3562_kv_cache_length(const rk_npu_rk3562_kv_cache* cache);
+int rk_npu_rk3562_attention_cached_f16(rk_npu_rk3562_kv_cache* cache, int query_heads,
+                                      int queries, const uint16_t* Q, float scale,
+                                      int causal_offset, const uint8_t* mask, float* output);
+
+typedef struct rk_npu_rk3562_mla_cache rk_npu_rk3562_mla_cache;
+/* Copies kv_b. absorbed=0 stores expanded K/V and projects only new tokens;
+ * absorbed=1 stores latent and combined keys. Tensor shapes match the stateless MLA API.
+ */
+rk_npu_rk3562_mla_cache* rk_npu_rk3562_mla_cache_create(
+    rk_npu_iommu_domain* domain, int capacity, int absorbed, const uint16_t* kv_b);
+void rk_npu_rk3562_mla_cache_free(rk_npu_rk3562_mla_cache* cache);
+int rk_npu_rk3562_mla_cache_load(rk_npu_rk3562_mla_cache* cache, int tokens,
+                                const uint16_t* latent, const uint16_t* rope_key);
+int rk_npu_rk3562_mla_cache_append(rk_npu_rk3562_mla_cache* cache, int tokens,
+                                  const uint16_t* latent, const uint16_t* rope_key);
+int rk_npu_rk3562_mla_cache_truncate(rk_npu_rk3562_mla_cache* cache, int length);
+int rk_npu_rk3562_mla_cache_length(const rk_npu_rk3562_mla_cache* cache);
+int rk_npu_rk3562_mla_cached_f16(rk_npu_rk3562_mla_cache* cache, int queries,
+                                const uint16_t* Q, const float* gate, int causal_offset,
+                                const uint8_t* mask, float* output);
+
+typedef struct {
+    int tokens, key_heads, value_heads, key_dim, value_dim;
+    rk_npu_gdn_precision precision;
+    rk_npu_gdn_head_mapping head_mapping;
+} rk_npu_rk3562_gdn_config;
+
+/* One sequence, FP32 compact Q/K[tokens,key_heads,key_dim], V/O[tokens,
+ * value_heads,value_dim], and g/beta[tokens,value_heads]. Q/K are normalized
+ * and Q is unscaled. g is nonpositive (including -infinity), beta is in [0,1].
+ * State is [value_heads,value_dim,key_dim]; NULL initial_state means zero.
+ * State products use TF32 NPU. CPU applies decay and rank-1 state updates.
+ * final_state may alias initial_state; other buffers must not overlap.
+ * final_state is written only on success.
+ */
+int rk_npu_rk3562_gdn(rk_npu_iommu_domain* domain, const rk_npu_rk3562_gdn_config* config,
+                     const float* Q, const float* K, const float* V, const float* g,
+                     const float* beta, const float* initial_state, float* output, float* final_state);
+/* CPU K4 convolution, SiLU and Q/K normalization feed the same recurrence.
+ * Each projected row concatenates Q, K, V. stride counts FP32 elements.
+ * weights[channels,4] and history[channels,3] are oldest first.
+ * final_history may alias history; it is written only on success.
+ */
+int rk_npu_rk3562_gdn_projected(rk_npu_iommu_domain* domain,
+                                const rk_npu_rk3562_gdn_config* config,
+                                const float* projected, size_t stride, const float* weights,
+                                const float* history, const float* g, const float* beta,
+                                const float* initial_state, float* output, float* final_state,
+                                float* final_history);
+#ifdef __cplusplus
+}
+#endif
+
+#endif

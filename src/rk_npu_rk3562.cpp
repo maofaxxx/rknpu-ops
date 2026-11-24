@@ -1,0 +1,980 @@
+#include "rk_npu_rk3562.h"
+#include "rk_npu_rk3562_gemm.h"
+#include "rk_npu_rk3562_packed_kv.h"
+#include "rk_npu_internal.h"
+#include "rk_npu_half_bits.h"
+#include "rk_npu_bfloat_bits.h"
+#include "rk_npu_cpu_kernels.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <new>
+#include <type_traits>
+
+namespace {
+
+constexpr size_t TileM = 16;
+constexpr size_t TileN = rknpu2_matmul_open::rk3562::KvTile;
+constexpr size_t TileK = rknpu2_matmul_open::rk3562::KvTile;
+constexpr size_t Tf32TileK = 16;
+constexpr size_t HalfSurfaceChannels = 8;
+constexpr size_t BufferBytes = 4096;
+constexpr size_t ChainSlots = 16;
+constexpr size_t TileOutputBytes = TileM * TileN * sizeof(float);
+constexpr size_t MaxHalfTileK = 4096;
+constexpr size_t MaxInt8TileK = 8192;
+constexpr size_t FusionOperandBytes = TileM * TileN * sizeof(uint16_t);
+constexpr uint16_t InputAddressReg = 0x1088;
+constexpr uint16_t OutputAddressReg = 0x4018;
+constexpr uint16_t WeightAddressReg = 0x1110;
+using rknpu2_matmul_open::rk3562::PackedKv;
+
+struct TileBuffers {
+    rk_npu_ctx* ctx;
+    rk_npu_mem a{}, b{}, c{}, commands{}, task{};
+    size_t a_stride = 0, b_stride = 0;
+    size_t weight_word = 0;
+    size_t command_stride = 0;
+    size_t body_words = 0;
+
+    ~TileBuffers() {
+        for (auto* buffer : {&task, &commands, &c, &b, &a}) {
+            if (buffer->handle) rk_npu_mem_free(ctx, buffer);
+        }
+    }
+};
+
+enum class TilePrecision : uint32_t { INT8 = 0, FP16 = 2, BF16 = 3, TF32 = 5 };
+
+size_t reduction_tile(size_t k, TilePrecision precision) {
+    if (precision == TilePrecision::TF32) return Tf32TileK;
+    const size_t limit = precision == TilePrecision::INT8 ? MaxInt8TileK :
+                         precision == TilePrecision::FP16 ? MaxHalfTileK : TileK;
+    size_t size = TileK;
+    while (size < k && size < limit) size *= 2;
+    return size;
+}
+
+int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecision precision,
+                 size_t tile_k, bool resident, bool half_output = false,
+                 rk_npu_fuse_op op = RK_NPU_FUSE_NONE, size_t slots = ChainSlots) {
+    const bool fused = op != RK_NPU_FUSE_NONE;
+    const bool floating = precision != TilePrecision::INT8;
+    const bool tf32 = precision == TilePrecision::TF32;
+    const size_t element_bytes = tf32 ? sizeof(float) : floating ? sizeof(uint16_t) : sizeof(int8_t);
+    const size_t k_bytes = tile_k * element_bytes;
+    const size_t operand_offset = TileM * k_bytes;
+    const size_t weight_offset = operand_offset + FusionOperandBytes;
+    const size_t weight_bytes = TileN * k_bytes;
+    const uint32_t k_blocks = uint32_t(std::max<size_t>(1, k_bytes / 64));
+    const uint32_t cbuf_banks = k_blocks == 64 || (!floating && k_blocks == 128) ? 4 :
+                                k_blocks >= 32 ? 6 : 7;
+    const uint32_t line_grains = 512 / k_blocks;
+    const uint32_t mode = static_cast<uint32_t>(precision);
+    buffers.a_stride = fused ? weight_offset + weight_bytes : operand_offset;
+    buffers.b_stride = resident || fused ? 0 : weight_bytes;
+    for (auto* buffer : {&buffers.a, &buffers.b, &buffers.c, &buffers.task}) {
+        if ((resident || fused) && buffer == &buffers.b) continue;
+        const auto flags = buffer == &buffers.task ? RK_NPU_MEM_KERNEL_MAPPING : RK_NPU_MEM_DATA_DEFAULT;
+        size_t bytes = BufferBytes;
+        if (buffer == &buffers.a) bytes = slots * buffers.a_stride;
+        if (buffer == &buffers.b) bytes = slots * buffers.b_stride;
+        if (buffer == &buffers.c) bytes = slots * TileOutputBytes;
+        const int result = rk_npu_mem_alloc(domain, bytes, flags, buffer);
+        if (result != RK_NPU_OK) return result;
+    }
+
+    // RK3562 uses different CNA, accumulator and DPU offsets from RK3588.
+    // Tiles have M=16 and N=32. The CNA and CBUF transfer geometry depends
+    // on the number of 64-byte reduction blocks.
+    const uint64_t weight_dma = fused ? buffers.a.dma_addr + weight_offset : buffers.b.dma_addr;
+    const uint64_t gemm[] = {
+        E(0x0201, 0x1004, 0x0000000e),
+        E(0x0801, 0x3004, 0x0000000e),
+        E(0x0201, 0x1038, 0x00000008),
+        E(0x1001, 0x4004, 0x0000000e),
+        E(0x0201, 0x100c, floating ? 0x30200000 | (mode << 7) | (mode << 4) : 0x30000000),
+        E(0x0201, 0x1010, 0x3c + line_grains),
+        E(0x0201, 0x1014, 0x00000009),
+        E(0x0201, 0x1018, 0x00180000 | (cbuf_banks << 8) | cbuf_banks),
+        E(0x0201, 0x101c, weight_bytes),
+        E(0x0201, 0x1020, 0x20000000 | k_bytes),
+        E(0x0201, 0x1024, 0x01010020),
+        E(0x0201, 0x1028, tile_k),
+        E(0x0201, 0x102c, 0x00010010),
+        E(0x0201, 0x1030, 0x00000001),
+        E(0x0201, 0x1034, 0x00000010),
+        E(0x0201, 0x1038, 0x00000008),
+        E(0x0201, 0x103c, k_blocks << 16),
+        E(0x0201, 0x1040, cbuf_banks << 25),
+        E(0x0201, 0x1044, 0x00010000 | k_blocks),
+        E(0x0201, 0x1048, 0x0000000b),
+        E(0x0201, 0x104c, 0x00010001),
+        E(0x0201, 0x1050, 0x00010001),
+        E(0x0201, 0x1054, 0x00000000),
+        E(0x0201, 0x1058, 0x00000000),
+        E(0x0201, 0x105c, 0x00000000),
+        E(0x0201, 0x1060, 0x00000000),
+        E(0x0201, 0x1064, 0x00000000),
+        E(0x0201, 0x1068, 0x00000000),
+        E(0x0201, 0x106c, 0x00000020),
+        E(0x0201, 0x1070, 0x00000000),
+        E(0x0201, 0x1074, 0x00000000),
+        E(0x0201, 0x1078, 0x00010010),
+        E(0x0201, 0x107c, tile_k),
+        E(0x0201, 0x1080, 0x00000000),
+        E(0x0201, 0x1084, 0x00000000),
+        E(0x0201, InputAddressReg, uint32_t(buffers.a.dma_addr)),
+        E(0x0201, 0x108c, 0x000f400f),
+        E(0x0201, 0x1090, k_bytes / 16),
+        E(0x0201, 0x1094, 0x00000001),
+        E(0x0201, 0x1098, 0x00000010),
+        E(0x0201, 0x1100, 0x00000000),
+        E(0x0201, 0x1104, 0x00000000),
+        E(0x0201, WeightAddressReg, uint32_t(weight_dma)),
+        E(0x0201, 0x1140, 0x00000000),
+        E(0x0201, 0x1144, 0x00000000),
+        E(0x0201, 0x118c, 0x00000000),
+        // Accumulator output geometry.
+        E(0x0801, 0x3018, floating ? mode << 8 : 0x00000001),
+        E(0x0801, 0x301c, 0x000f0000),
+        E(0x0801, 0x3020, 0x0000001f),
+        E(0x0801, 0x3024, 0x00000000),
+        // DPU output and elementwise configuration.
+        E(0x1001, 0x400c, 0x000001e4),
+        E(0x1001, 0x4010, half_output ? 0x40000002 : tf32 ? 0xb4000005 : floating ? 0xa0000000 | mode : 0x80000000),
+        E(0x1001, 0x4014, 0x00000000),
+        E(0x1001, OutputAddressReg, uint32_t(buffers.c.dma_addr)),
+        E(0x1001, 0x401c, half_output ? 0x10 : 1),
+        E(0x1001, 0x4020, 0x00000000),
+        E(0x1001, 0x4024, 0x0000000f),
+        E(0x1001, 0x4028, half_output ? 0 : 7),
+        E(0x1001, 0x402c, 0x0000001f),
+        E(0x1001, 0x4030, floating ? 0x001f0001 : 0x001f0003),
+        E(0x1001, 0x4034, 0x000f0000),
+        E(0x1001, 0x4038, floating ? 0x00000053 : 0x00020040),
+        E(0x1001, 0x403c, 0x00000000),
+        E(0x1001, 0x4040, 0x00000000),
+        E(0x1001, 0x4044, 0x00000000),
+        E(0x1001, 0x4048, 0x80000000),
+        E(0x1001, 0x404c, 0x7fffffff),
+        E(0x1001, 0x4050, half_output ? 2 : floating ? 0x00000126 : 0x0000036e),
+        E(0x1001, 0x4054, floating ? 0x00000000 : 0x80000000),
+        E(0x1001, 0x4058, 0x80000000),
+        E(0x1001, 0x405c, 0x7fffffff),
+        E(0x1001, 0x4060, 0x00000013),
+        E(0x1001, 0x4064, 0x00000000),
+        E(0x1001, 0x4068, 0x00000000),
+        E(0x1001, 0x406c, 0x80000000),
+        E(0x1001, 0x4070, 0x7fffffff),
+        E(0x1001, 0x4074, 0x80000000),
+        E(0x1001, 0x4078, 0x7fffffff),
+        E(0x1001, 0x407c, op == RK_NPU_FUSE_ADD ? 0x0002c0c0 : op == RK_NPU_FUSE_MUL ? 0x01004194 : 0x010041c1),
+        E(0x1001, 0x4080, 0x00000000),
+        E(0x1001, 0x4084, 0x00000001),
+        E(0x1001, 0x4088, 0x80000000),
+        E(0x1001, 0x408c, 0x7fffffff),
+        E(0x1001, 0x4090, 0x00000000),
+        E(0x1001, 0x4094, 0x00000000),
+        E(0x1001, 0x4098, 0x00000000),
+        E(0x1001, 0x409c, 0x00000000),
+        E(0x1001, 0x40a0, 0x00000000),
+        E(0x1001, 0x40a4, 0x80000000),
+        E(0x1001, 0x40a8, 0x7fffffff),
+        E(0x1001, 0x40ac, 0x00000000),
+        E(0x1001, 0x40b0, half_output ? 0x00010001 : 1),
+        E(0x1001, 0x40b4, 0x00000000),
+        E(0x1001, 0x40b8, half_output ? 0x10 : floating ? 2 : 4),
+        E(0x1001, 0x40bc, 0x00000000),
+        E(0x1001, 0x40c0, half_output ? 0x00040102 : 0x04440102),
+        E(0x1001, 0x40c8, 0x00000000),
+        E(0x1001, 0x40cc, 0x00000000),
+        E(0x1001, 0x4100, 0x00000000),
+        E(0x1001, 0x4104, 0x00000000),
+        E(0x1001, 0x4108, 0x00000000),
+        E(0x1001, 0x410c, 0x00000000),
+        E(0x1001, 0x4110, 0x00000000),
+        E(0x1001, 0x4114, 0x00000000),
+        E(0x1001, 0x4118, 0x00000000),
+        E(0x1001, 0x411c, 0x00000000),
+        E(0x1001, 0x4120, 0x00000000),
+        E(0x1001, 0x4124, 0x00000000),
+        E(0x1001, 0x4128, 0x00000000),
+        E(0x1001, 0x412c, 0x00000000),
+    };
+    // In flying mode the GEMM accumulator supplies the first operand directly.
+    // ERDMA only reads the FP16 operand, in blocks of eight output channels.
+    const uint64_t rdma[] = {
+        E(0x2001, 0x500c, 0),
+        E(0x2001, 0x5010, TileM - 1),
+        E(0x2001, 0x5014, TileN - 1),
+        E(0x2001, 0x5018, 0),
+        E(0x2001, 0x501c, 0),
+        E(0x2001, 0x5020, 0),
+        E(0x2001, 0x5028, 0),
+        E(0x2001, 0x502c, 0),
+        E(0x2001, 0x5034, 0x40000008),
+        E(0x2001, 0x5038, uint32_t(buffers.a.dma_addr + operand_offset)),
+        E(0x2001, 0x5040, 0x10),
+        E(0x2001, 0x5044, 0x00017858),
+        E(0x2001, 0x5048, 0),
+        E(0x2001, 0x504c, 0),
+        E(0x2001, 0x5064, 0),
+        E(0x2001, 0x506c, 0),
+        E(0x2001, 0x5078, 0),
+        E(0x2001, 0x507c, 0),
+    };
+    const uint32_t enable = fused ? 0x1d : 0xd;
+    const uint64_t tail[] = {
+        E(0x0401, 0x8028, 0x0000000c),
+        E(0x0401, 0x802c, 0xffffffff),
+        // PC chain termination and operation enable.
+        E(0x0000, 0x0000, 0x00000000),
+        E(0x0101, 0x0014, 0x00000000),
+        E(0x0041, 0x0000, 0x00000000),
+        E(0x0081, 0x0008, enable),
+    };
+    constexpr size_t chain_words = 4;
+    uint64_t commands[std::size(gemm) + std::size(rdma) + std::size(tail) + 2]{};
+    auto* next_word = commands;
+    for (uint64_t word : gemm) {
+        if (fused && uint16_t(word) == 0x100c) *next_word++ = E(0x2001, 0x5004, 0xe);
+        *next_word++ = word;
+    }
+    if (fused) next_word = std::copy(std::begin(rdma), std::end(rdma), next_word);
+    next_word = std::copy(std::begin(tail), std::end(tail), next_word);
+    const size_t word_count = size_t(next_word - commands);
+    const size_t stride = (word_count + 1) & ~size_t(1);
+    static_assert(sizeof(commands) <= BufferBytes);
+    static_assert(ChainSlots * sizeof(rknpu_task) <= BufferBytes);
+    const int result = rk_npu_mem_alloc(domain, slots * stride * sizeof(uint64_t),
+                                       RK_NPU_MEM_DATA_DEFAULT, &buffers.commands);
+    if (result != RK_NPU_OK) return result;
+    buffers.command_stride = stride;
+    buffers.body_words = word_count - chain_words;
+
+    const auto word_index = [&](uint16_t reg) {
+        return size_t(std::find_if(commands, next_word,
+            [reg](uint64_t word) { return uint16_t(word) == reg; }) - commands);
+    };
+    const size_t input_word = word_index(InputAddressReg);
+    const size_t output_word = word_index(OutputAddressReg);
+    buffers.weight_word = word_index(WeightAddressReg);
+    auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+    auto* tasks = static_cast<rknpu_task*>(buffers.task.vaddr);
+    for (size_t i = 0; i < slots; ++i) {
+        auto* slot = words + i * stride;
+        std::copy_n(commands, stride, slot);
+        const uint64_t input_dma = buffers.a.dma_addr + i * buffers.a_stride;
+        slot[input_word] = E(0x0201, InputAddressReg, uint32_t(input_dma));
+        slot[buffers.weight_word] = E(0x0201, WeightAddressReg,
+            uint32_t(fused ? input_dma + weight_offset : weight_dma + i * buffers.b_stride));
+        if (fused) slot[word_index(0x5038)] = E(0x2001, 0x5038, uint32_t(input_dma + operand_offset));
+        slot[output_word] = E(0x1001, OutputAddressReg, uint32_t(buffers.c.dma_addr + i * TileOutputBytes));
+        auto& task = tasks[i];
+        task = {};
+        task.regcmd_addr = buffers.commands.dma_addr + i * stride * sizeof(uint64_t);
+        task.regcfg_amount = buffers.body_words;
+        task.int_mask = 0x300;  // DPU completion
+        task.int_clear = 0x1ffff;
+        task.enable_mask = enable;
+        if (fused) task.op_idx = 3;
+    }
+    return RK_NPU_OK;
+}
+
+int sync_prefix(rk_npu_ctx* ctx, const rk_npu_mem& memory, size_t bytes, rk_npu_sync_dir direction) {
+    rk_npu_mem view{};
+    const int result = rk_npu_mem_view(&memory, 0, bytes, &view);
+    return result == RK_NPU_OK ? rk_npu_mem_sync(ctx, &view, direction) : result;
+}
+
+int submit_chain(TileBuffers& buffers, size_t count) {
+    const size_t stride = buffers.command_stride;
+    const size_t body_words = buffers.body_words;
+    auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+    for (size_t i = 0; i < count; ++i) {
+        auto* tail = words + i * stride + body_words;
+        const bool has_next = i + 1 < count;
+        const auto next = uint32_t(buffers.commands.dma_addr + (i + 1) * stride * sizeof(uint64_t));
+        tail[0] = has_next ? E(T_PC_REG, R_PC_BASE_ADDRESS, next) : E(T_NOP, 0, 0);
+        tail[1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, has_next ? (body_words + 1) / 2 + 1 : 0);
+    }
+    int rc = sync_prefix(buffers.ctx, buffers.a, count * buffers.a_stride, RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+    if (buffers.b_stride) {
+        rc = sync_prefix(buffers.ctx, buffers.b, count * buffers.b_stride, RK_NPU_SYNC_TO_DEVICE);
+        if (rc != RK_NPU_OK) return rc;
+    }
+    rc = sync_prefix(buffers.ctx, buffers.commands, count * stride * sizeof(uint64_t), RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+    rc = rknpu2_matmul_open::detail::do_submit(buffers.ctx->fd, buffers.task.obj_addr, int(count), 0);
+    if (rc != RK_NPU_OK) return rc;
+    return sync_prefix(buffers.ctx, buffers.c, count * TileOutputBytes, RK_NPU_SYNC_FROM_DEVICE);
+}
+
+int run_resident_gemm(TileBuffers& buffers, int M, int N, int K,
+                      const uint16_t* a, const PackedKv& b, int head, float* c) {
+    const size_t k_tiles = (size_t(K) + TileK - 1) / TileK;
+    const size_t n_tiles = (size_t(N) + TileN - 1) / TileN;
+    const size_t tile_count = n_tiles * k_tiles;
+    const size_t stride = buffers.command_stride;
+    auto* inputs = static_cast<uint16_t*>(buffers.a.vaddr);
+    const auto* outputs = static_cast<const float*>(buffers.c.vaddr);
+    auto* commands = static_cast<uint64_t*>(buffers.commands.vaddr);
+    for (size_t m = 0; m < size_t(M); m += TileM) {
+        const size_t rows = std::min(TileM, size_t(M) - m);
+        for (size_t first = 0; first < tile_count; first += ChainSlots) {
+            const size_t count = std::min(ChainSlots, tile_count - first);
+            for (size_t i = 0; i < count; ++i) {
+                const size_t n = (first + i) / k_tiles * TileN;
+                const size_t k = (first + i) % k_tiles * TileK;
+                const size_t reduction = std::min(TileK, size_t(K) - k);
+                auto* input = inputs + i * TileM * TileK;
+                for (size_t row = 0; row < rows; ++row) {
+                    auto* dst = input + row * TileK;
+                    std::copy_n(a + (m + row) * K + k, reduction, dst);
+                    std::fill(dst + reduction, dst + TileK, uint16_t(0));
+                }
+                std::fill(input + rows * TileK, input + TileM * TileK, uint16_t(0));
+
+                auto* slot = commands + i * stride;
+                slot[buffers.weight_word] = E(0x0201, WeightAddressReg, uint32_t(b.dma_address(head, n, k)));
+            }
+            const int result = submit_chain(buffers, count);
+            if (result != RK_NPU_OK) return result;
+
+            // Preserve the original FP32 split-K accumulation order across chains.
+            for (size_t i = 0; i < count; ++i) {
+                const size_t n = (first + i) / k_tiles * TileN;
+                const bool first_k = (first + i) % k_tiles == 0;
+                const size_t cols = std::min(TileN, size_t(N) - n);
+                const auto* output = outputs + i * TileM * TileN;
+                for (size_t row = 0; row < rows; ++row) {
+                    auto* dst = c + (m + row) * N + n;
+                    for (size_t col = 0; col < cols; ++col)
+                        dst[col] = (first_k ? 0.0f : dst[col]) + output[row * TileN + col];
+                }
+            }
+        }
+    }
+    return RK_NPU_OK;
+}
+
+// FP16 DPU output and ERDMA operands use the same surface layout.
+size_t half_surface_offset(size_t row, size_t col) {
+    return (col / HalfSurfaceChannels * TileM + row) * HalfSurfaceChannels + col % HalfSurfaceChannels;
+}
+
+template <typename Input, typename Accumulator, bool HalfOutput = false, typename Output, typename Epilogue>
+int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+             const Input* a, const Input* b, Output* c, Epilogue epilogue,
+             TilePrecision precision = std::is_same_v<Input, uint16_t> ? TilePrecision::FP16 : TilePrecision::INT8,
+             rk_npu_fuse_op op = RK_NPU_FUSE_NONE, const uint16_t* operand = nullptr,
+             TileBuffers* scratch = nullptr) {
+    if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 || !a || !b || !c)
+        return RK_NPU_ERR_PARAM;
+    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
+    if (uint64_t(M) * K > PTRDIFF_MAX / sizeof(*a) / batches ||
+        uint64_t(K) * N > PTRDIFF_MAX / sizeof(*b) / batches ||
+        uint64_t(M) * N > PTRDIFF_MAX / sizeof(*c) / batches)
+        return RK_NPU_ERR_PARAM;
+
+    const size_t tile_k = reduction_tile(K, precision);
+    const size_t weight_tile_n = precision == TilePrecision::INT8 ? 16 : 8;
+    const size_t weight_tile_k = std::min(tile_k, TileK);
+    const size_t k_tiles = (size_t(K) + tile_k - 1) / tile_k;
+    const size_t n_tiles = (size_t(N) + TileN - 1) / TileN;
+    const size_t m_tiles = (size_t(M) + TileM - 1) / TileM;
+    const size_t per_matrix = m_tiles * n_tiles;
+    TileBuffers local{domain->ctx};
+    auto& buffers = scratch ? *scratch : local;
+    // Scratch users can vary M/N/batch between calls. Keep their full chain.
+    const size_t slots = scratch ? ChainSlots : std::min(ChainSlots,
+        std::min(per_matrix, ChainSlots) * std::min(k_tiles, ChainSlots) * std::min(size_t(batches), ChainSlots));
+    if (!buffers.commands.handle) {
+        const int prepared = prepare_tile(domain, buffers, precision, tile_k, false, HalfOutput, op, slots);
+        if (prepared != RK_NPU_OK) return prepared;
+    }
+
+    struct Tile { size_t batch, m, n, k; };
+    Tile queued[ChainSlots];
+    size_t count = 0;
+    Accumulator partial[TileM][TileN]{};
+    using TileOutput = std::conditional_t<HalfOutput, uint16_t, Accumulator>;
+    const auto flush = [&]() -> int {
+        const int rc = submit_chain(buffers, count);
+        if (rc != RK_NPU_OK) return rc;
+        for (size_t i = 0; i < count; ++i) {
+            const auto [batch, m, n, k] = queued[i];
+            const size_t rows = std::min(TileM, size_t(M) - m);
+            const size_t cols = std::min(TileN, size_t(N) - n);
+            const auto* output = reinterpret_cast<const TileOutput*>(
+                static_cast<const char*>(buffers.c.vaddr) + i * TileOutputBytes);
+            for (size_t row = 0; row < rows; ++row) {
+                const size_t offset = (batch * M + m + row) * N + n;
+                for (size_t col = 0; col < cols; ++col) {
+                    if constexpr (HalfOutput) {
+                        c[offset + col] = output[half_surface_offset(row, col)];
+                    } else {
+                        auto& sum = partial[row][col];
+                        sum = (k == 0 ? Accumulator{} : sum) + output[row * TileN + col];
+                        if (k + tile_k >= size_t(K)) c[offset + col] = epilogue(sum, offset + col, n + col);
+                    }
+                }
+            }
+        }
+        count = 0;
+        return RK_NPU_OK;
+    };
+
+    for (size_t batch = 0; batch < size_t(batches); ++batch) {
+        const auto* batch_a = a + batch * M * K;
+        const auto* batch_b = b + batch * K * N;
+        for (size_t m = 0; m < size_t(M); m += TileM) {
+            const size_t rows = std::min(TileM, size_t(M) - m);
+            for (size_t n = 0; n < size_t(N); n += TileN) {
+                const size_t cols = std::min(TileN, size_t(N) - n);
+                for (size_t k = 0; k < size_t(K); k += tile_k) {
+                    const size_t reduction = std::min(tile_k, size_t(K) - k);
+                    auto* packed_a = reinterpret_cast<Input*>(static_cast<char*>(buffers.a.vaddr) + count * buffers.a_stride);
+                    Input* packed_b;
+                    if (operand) {
+                        auto* packed_operand = packed_a + TileM * tile_k;
+                        std::fill_n(packed_operand, TileM * TileN, Input{});
+                        for (size_t row = 0; row < rows; ++row) {
+                            const auto* src = operand + (batch * M + m + row) * N + n;
+                            for (size_t col = 0; col < cols; ++col)
+                                packed_operand[half_surface_offset(row, col)] = src[col];
+                        }
+                        packed_b = packed_operand + TileM * TileN;
+                    } else {
+                        packed_b = reinterpret_cast<Input*>(static_cast<char*>(buffers.b.vaddr) + count * buffers.b_stride);
+                    }
+                    if (rows != TileM || reduction != tile_k) std::fill_n(packed_a, TileM * tile_k, Input{});
+                    for (size_t row = 0; row < rows; ++row)
+                        std::copy_n(batch_a + (m + row) * K + k, reduction, packed_a + row * tile_k);
+                    if (cols != TileN || reduction != tile_k) std::fill_n(packed_b, TileN * tile_k, Input{});
+                    for (size_t start = 0; start < reduction; start += weight_tile_k) {
+                        const size_t span = std::min(weight_tile_k, reduction - start);
+                        for (size_t col = 0; col < cols; ++col) {
+                            const size_t surface = col / weight_tile_n * tile_k + start;
+                            auto* dst = packed_b + surface * weight_tile_n + col % weight_tile_n * weight_tile_k;
+                            const auto* src = batch_b + (k + start) * N + n + col;
+                            for (size_t inner = 0; inner < span; ++inner) dst[inner] = src[inner * N];
+                        }
+                    }
+                    queued[count++] = {batch, m, n, k};
+                    if (count == slots) {
+                        const int rc = flush();
+                        if (rc != RK_NPU_OK) return rc;
+                    }
+                }
+            }
+        }
+    }
+    return count ? flush() : RK_NPU_OK;
+}
+
+int32_t signed_accumulator(uint32_t bits) {
+    int32_t value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+}  // namespace
+
+extern "C" int rk_npu_rk3562_i8i8i32(
+    rk_npu_iommu_domain* domain, int M, int N, int K,
+    const int8_t* a, const int8_t* b, int32_t* c) {
+    return run_gemm<int8_t, uint32_t>(domain, M, N, K, 1, a, b, c,
+        [](uint32_t value, size_t, size_t) { return signed_accumulator(value); });
+}
+
+extern "C" int rk_npu_rk3562_i8i8f32(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const int8_t* a, const int8_t* b, float* c) {
+    return run_gemm<int8_t, uint32_t>(domain, M, N, K, batches, a, b, c,
+        [](uint32_t value, size_t, size_t) { return float(signed_accumulator(value)); });
+}
+
+extern "C" int rk_npu_rk3562_f16f16f32(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const uint16_t* a, const uint16_t* b, float* c) {
+    return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c,
+        [](float value, size_t, size_t) { return value; });
+}
+
+
+extern "C" int rk_npu_rk3562_bf16bf16f32(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const uint16_t* a, const uint16_t* b, float* c) {
+    return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::BF16);
+}
+
+extern "C" int rk_npu_rk3562_bf16bf16bf16(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const uint16_t* a, const uint16_t* b, uint16_t* c) {
+    return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c,
+        [](float value, size_t, size_t) { return rknpu2_matmul_open::bits::float_to_bfloat(value); },
+        TilePrecision::BF16);
+}
+
+extern "C" int rk_npu_rk3562_tf32tf32f32(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const float* a, const float* b, float* c) {
+    return run_gemm<float, float>(domain, M, N, K, batches, a, b, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::TF32);
+}
+extern "C" int rk_npu_rk3562_f16f16f16(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const uint16_t* a, const uint16_t* b, rk_npu_fuse_op op,
+    const uint16_t* operand, uint16_t* c) {
+    if ((op != RK_NPU_FUSE_NONE && op != RK_NPU_FUSE_MUL && op != RK_NPU_FUSE_ADD) ||
+        (op != RK_NPU_FUSE_NONE && !operand))
+        return RK_NPU_ERR_PARAM;
+    const auto epilogue = [op, operand](float value, size_t index, size_t) {
+        if (op == RK_NPU_FUSE_MUL) value *= rknpu2_matmul_open::bits::half_to_float(operand[index]);
+        if (op == RK_NPU_FUSE_ADD) value += rknpu2_matmul_open::bits::half_to_float(operand[index]);
+        return rknpu2_matmul_open::bits::float_to_half(value);
+    };
+    if (K <= int(MaxHalfTileK))
+        return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, a, b, c,
+            epilogue, TilePrecision::FP16, op, op == RK_NPU_FUSE_NONE ? nullptr : operand);
+    return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c, epilogue);
+}
+
+extern "C" int rk_npu_rk3562_f16_gelu(
+    rk_npu_iommu_domain* domain, int M, int N, int K,
+    const uint16_t* a, const uint16_t* b, const float* bias, uint16_t* c) {
+    if (!bias) return RK_NPU_ERR_PARAM;
+    return run_gemm<uint16_t, float>(domain, M, N, K, 1, a, b, c,
+        [bias](float value, size_t, size_t col) {
+            const float x = value + bias[col];
+            const float gelu = 0.5f * x * (1.0f + std::tanh(0.7978845608f * x * (1.0f + 0.044715f * x * x)));
+            return rknpu2_matmul_open::bits::float_to_half(gelu);
+        });
+}
+
+namespace {
+
+bool i4_codes(const int8_t* data, size_t count) {
+    return std::all_of(data, data + count, [](int8_t code) { return code >= -8 && code <= 7; });
+}
+
+template <typename Input>
+float activation_value(Input input) {
+    if constexpr (std::is_same_v<Input, uint16_t>)
+        return rknpu2_matmul_open::bits::half_to_float(input);
+    else
+        return input;
+}
+
+template <typename Input, typename Output>
+int run_quant(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+              const Input* a, const int8_t* b, const float* scales_a,
+              const float* scales_b, Output* c, bool nearest_even = false, TileBuffers* scratch = nullptr) {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || !b || !scales_b || !c ||
+        (weight_bits != 4 && weight_bits != 8) ||
+        uint64_t(M) * K > PTRDIFF_MAX / sizeof(*a) || uint64_t(K) * N > PTRDIFF_MAX ||
+        uint64_t(M) * N > PTRDIFF_MAX / sizeof(*c))
+        return RK_NPU_ERR_PARAM;
+    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
+    if (weight_bits == 4 && !i4_codes(b, size_t(K) * N)) return RK_NPU_ERR_PARAM;
+    for (int n = 0; n < N; ++n)
+        if (!std::isfinite(scales_b[n]) || !(scales_b[n] > 0)) return RK_NPU_ERR_PARAM;
+
+    std::vector<int8_t> codes(size_t(M) * K);
+    std::vector<float> row_scale(M);
+    for (int m = 0; m < M; ++m) {
+        float max_abs = 0;
+        for (int k = 0; k < K; ++k) {
+            const float value = activation_value(a[size_t(m) * K + k]);
+            if (!std::isfinite(value)) return RK_NPU_ERR_PARAM;
+            max_abs = std::max(max_abs, std::abs(value));
+        }
+        const float scale = scales_a ? scales_a[m] :
+            (max_abs == 0 ? 1.0f : std::max(max_abs / 127.0f, std::numeric_limits<float>::min()));
+        if (!std::isfinite(scale) || !(scale > 0)) return RK_NPU_ERR_PARAM;
+        row_scale[m] = scale;
+    }
+
+    const bool small_scale = std::any_of(row_scale.begin(), row_scale.end(), [](float scale) {
+        return !std::isfinite(1.0f / scale);
+    });
+    if (nearest_even || small_scale) {
+        for (int m = 0; m < M; ++m)
+            for (int k = 0; k < K; ++k) {
+                const float value = activation_value(a[size_t(m) * K + k]);
+                const float inverse = 1.0f / row_scale[m];
+                const float scaled = nearest_even || !std::isfinite(inverse)
+                    ? value / row_scale[m] : value * inverse;
+                const float normalized = std::clamp(scaled, -127.0f, 127.0f);
+                if (!nearest_even) {
+                    codes[size_t(m) * K + k] = int8_t(std::round(normalized));
+                    continue;
+                }
+                const float lower = std::floor(normalized);
+                const float fraction = normalized - lower;
+                const bool up = fraction > 0.5f || (fraction == 0.5f && int(lower) % 2 != 0);
+                codes[size_t(m) * K + k] = int8_t(int(lower) + up);
+            }
+    } else {
+        // Use the same symmetric INT8 packing as the typed RK3588 W8A8 path.
+        if constexpr (std::is_same_v<Input, uint16_t>)
+            rknpu2_matmul_open::cpu::i8_pack_a_f16_quant_normal_strided(M, K, K, a, K,
+                                                                     row_scale.data(), codes.data());
+        else
+            rknpu2_matmul_open::cpu::i8_pack_a_f32_quant_normal_strided(M, K, K, a, K,
+                                                                     row_scale.data(), codes.data());
+    }
+
+    return run_gemm<int8_t, uint32_t>(domain, M, N, K, 1, codes.data(), b, c,
+        [&row_scale, scales_b, N](uint32_t bits, size_t index, size_t col) -> Output {
+            const float value = (float(signed_accumulator(bits)) * row_scale[index / N]) * scales_b[col];
+            if constexpr (std::is_same_v<Output, uint16_t>)
+                return rknpu2_matmul_open::bits::float_to_half(value);
+            else
+                return value;
+        }, TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, scratch);
+}
+
+}  // namespace
+
+extern "C" int rk_npu_rk3562_i4i4i32(
+    rk_npu_iommu_domain* domain, int M, int N, int K,
+    const int8_t* a, const int8_t* b, int32_t* c) {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || !b || !c ||
+        uint64_t(M) * K > PTRDIFF_MAX || uint64_t(K) * N > PTRDIFF_MAX ||
+        uint64_t(M) * N > PTRDIFF_MAX / sizeof(*c))
+        return RK_NPU_ERR_PARAM;
+    if (!i4_codes(a, size_t(M) * K) || !i4_codes(b, size_t(K) * N))
+        return RK_NPU_ERR_PARAM;
+    return rk_npu_rk3562_i8i8i32(domain, M, N, K, a, b, c);
+}
+
+extern "C" int rk_npu_rk3562_quant_f32(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+    const float* a, const int8_t* b, const float* scales_a, const float* scales_b, float* c) try {
+    return run_quant(domain, M, N, K, weight_bits, a, b, scales_a, scales_b, c);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_quant_f16(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+    const uint16_t* a, const int8_t* b, const float* scales_a, const float* scales_b, uint16_t* c) try {
+    return run_quant(domain, M, N, K, weight_bits, a, b, scales_a, scales_b, c);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_w4a8_swiglu(
+    rk_npu_iommu_domain* domain, int M, int H, int K, const float* a,
+    const int8_t* gate_up, const float* gate_up_scale, float* middle) try {
+    if (!domain || M <= 0 || H <= 0 || K <= 0 || H > std::numeric_limits<int>::max() / 2 ||
+        uint64_t(M) * H * 2 > PTRDIFF_MAX / sizeof(float) || !a || !gate_up ||
+        !gate_up_scale || !middle)
+        return RK_NPU_ERR_PARAM;
+    std::vector<float> projected(size_t(M) * H * 2);
+    const int result = run_quant(domain, M, H * 2, K, 4, a, gate_up,
+                                 nullptr, gate_up_scale, projected.data());
+    if (result != RK_NPU_OK) return result;
+    for (int m = 0; m < M; ++m) {
+        const float* row = projected.data() + size_t(m) * H * 2;
+        for (int h = 0; h < H; ++h) {
+            const float gate = row[h];
+            middle[size_t(m) * H + h] = (gate / (1.0f + std::exp(-gate))) * row[H + h];
+        }
+    }
+    return RK_NPU_OK;
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_w4a8_ffn(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int H, const float* a,
+    const int8_t* gate_up, const float* gate_up_scale,
+    const int8_t* down, const float* down_scale, float* c) try {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || H <= 0 ||
+        uint64_t(M) * H > PTRDIFF_MAX / sizeof(float) || !a || !gate_up ||
+        !gate_up_scale || !down || !down_scale || !c)
+        return RK_NPU_ERR_PARAM;
+    std::vector<float> middle(size_t(M) * H);
+    const int result = rk_npu_rk3562_w4a8_swiglu(domain, M, H, K, a, gate_up,
+                                                gate_up_scale, middle.data());
+    if (result != RK_NPU_OK) return result;
+    return run_quant(domain, M, N, H, 4, middle.data(), down, nullptr, down_scale, c);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+namespace {
+
+template <typename Input>
+int run_moe(
+    rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+    const Input* input, const float* row_scales, int expert_count, const rk_npu_rk3562_expert* experts,
+    const rk_npu_rk3562_expert* shared, int top_k, const int32_t* expert_ids,
+    const float* route_weights, float* output) {
+    if (!domain || !domain->ctx || rows <= 0 || hidden <= 0 || intermediate <= 0 ||
+        intermediate > std::numeric_limits<int>::max() / 2 || expert_count <= 0 ||
+        top_k <= 0 || !input || !experts || !expert_ids || !route_weights || !output ||
+        uint64_t(rows) * hidden > PTRDIFF_MAX / sizeof(float) ||
+        uint64_t(rows) * top_k > PTRDIFF_MAX / sizeof(float))
+        return RK_NPU_ERR_PARAM;
+    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
+    for (size_t i = 0; i < size_t(rows) * top_k; ++i)
+        if (expert_ids[i] < 0 || expert_ids[i] >= expert_count ||
+            !std::isfinite(route_weights[i]) || route_weights[i] < 0)
+            return RK_NPU_ERR_PARAM;
+
+    if constexpr (std::is_same_v<Input, int8_t>) {
+        if (!row_scales) return RK_NPU_ERR_PARAM;
+        for (int row = 0; row < rows; ++row)
+            if (!std::isfinite(row_scales[row]) || row_scales[row] <= 0)
+                return RK_NPU_ERR_PARAM;
+    }
+
+    std::vector<float> projected(size_t(intermediate) * 2), middle(intermediate), down(hidden);
+    TileBuffers gate_up_scratch{domain->ctx}, down_scratch{domain->ctx};
+    auto project_expert = [&](const rk_npu_rk3562_expert& expert, int row, float coefficient) {
+        const auto* token = input + size_t(row) * hidden;
+        int rc;
+        if constexpr (std::is_same_v<Input, int8_t>) {
+            if (!expert.gate_up || !expert.gate_up_scale ||
+                (expert.weight_bits != 4 && expert.weight_bits != 8) ||
+                uint64_t(hidden) * intermediate * 2 > PTRDIFF_MAX)
+                return RK_NPU_ERR_PARAM;
+            if (expert.weight_bits == 4 && !i4_codes(expert.gate_up, size_t(hidden) * intermediate * 2))
+                return RK_NPU_ERR_PARAM;
+            for (size_t col = 0; col < size_t(intermediate) * 2; ++col)
+                if (!std::isfinite(expert.gate_up_scale[col]) || expert.gate_up_scale[col] <= 0)
+                    return RK_NPU_ERR_PARAM;
+            rc = run_gemm<int8_t, uint32_t>(domain, 1, 2 * intermediate, hidden, 1,
+                token, expert.gate_up, projected.data(),
+                [&](uint32_t bits, size_t, size_t col) {
+                    return (float(signed_accumulator(bits)) * row_scales[row]) * expert.gate_up_scale[col];
+                }, TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, &gate_up_scratch);
+        } else {
+            rc = run_quant(domain, 1, 2 * intermediate, hidden, expert.weight_bits,
+                           token, expert.gate_up, nullptr, expert.gate_up_scale, projected.data(), true, &gate_up_scratch);
+        }
+        if (rc != RK_NPU_OK) return rc;
+        for (int h = 0; h < intermediate; ++h) {
+            const float gate = projected[h];
+            middle[h] = (gate / (1.0f + std::exp(-gate))) * projected[intermediate + h];
+        }
+        rc = run_quant(domain, 1, hidden, intermediate, expert.weight_bits, middle.data(),
+                       expert.down, nullptr, expert.down_scale, down.data(), true, &down_scratch);
+        if (rc != RK_NPU_OK) return rc;
+        for (int d = 0; d < hidden; ++d)
+            output[size_t(row) * hidden + d] += coefficient * down[d];
+        return RK_NPU_OK;
+    };
+    for (int row = 0; row < rows; ++row) {
+        std::fill_n(output + size_t(row) * hidden, hidden, 0.0f);
+        for (int slot = 0; slot < top_k; ++slot) {
+            const size_t i = size_t(row) * top_k + slot;
+            if (route_weights[i] == 0) continue;
+            const int rc = project_expert(experts[expert_ids[i]], row, route_weights[i]);
+            if (rc != RK_NPU_OK) return rc;
+        }
+        if (shared) {
+            const int rc = project_expert(*shared, row, 1.0f);
+            if (rc != RK_NPU_OK) return rc;
+        }
+    }
+    return RK_NPU_OK;
+}
+
+}  // namespace
+
+extern "C" int rk_npu_rk3562_moe_f32(
+    rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+    const float* input, int expert_count, const rk_npu_rk3562_expert* experts,
+    const rk_npu_rk3562_expert* shared, int top_k, const int32_t* expert_ids,
+    const float* route_weights, float* output) try {
+    return run_moe(domain, rows, hidden, intermediate, input, nullptr, expert_count, experts,
+                   shared, top_k, expert_ids, route_weights, output);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_moe_i8(
+    rk_npu_iommu_domain* domain, int rows, int hidden, int intermediate,
+    const int8_t* input, const float* row_scales, int expert_count,
+    const rk_npu_rk3562_expert* experts, const rk_npu_rk3562_expert* shared,
+    int top_k, const int32_t* expert_ids, const float* route_weights, float* output) try {
+    return run_moe(domain, rows, hidden, intermediate, input, row_scales, expert_count, experts,
+                   shared, top_k, expert_ids, route_weights, output);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+
+namespace rknpu2_matmul_open::rk3562 {
+namespace {
+constexpr size_t TileBytes = KvTile * KvTile * sizeof(uint16_t);
+size_t blocks(int count) { return (size_t(count) + KvTile - 1) / KvTile; }
+}  // namespace
+
+PackedKv::~PackedKv() {
+    if (memory_.handle) rk_npu_mem_free(ctx_, &memory_);
+}
+
+int PackedKv::allocate(rk_npu_iommu_domain* domain, int heads, int capacity, int channels, bool key) {
+    if (memory_.handle || !domain || !domain->ctx || heads <= 0 || capacity <= 0 || channels <= 0)
+        return RK_NPU_ERR_PARAM;
+    const size_t tb = blocks(capacity), cb = blocks(channels);
+    if (uint64_t(heads) * tb > PTRDIFF_MAX / TileBytes / cb) return RK_NPU_ERR_PARAM;
+
+    const uint64_t bytes = uint64_t(heads) * tb * cb * TileBytes;
+    const int result = rk_npu_mem_alloc(domain, bytes, RK_NPU_MEM_DATA_DEFAULT, &memory_);
+    if (result != RK_NPU_OK) return result;
+    ctx_ = domain->ctx;
+    domain_ = domain;
+    heads_ = heads;
+    capacity_ = capacity;
+    channels_ = channels;
+    token_blocks_ = tb;
+    channel_blocks_ = cb;
+    key_ = key;
+    std::memset(memory_.vaddr, 0, bytes);
+    return rk_npu_mem_sync(ctx_, &memory_, RK_NPU_SYNC_TO_DEVICE);
+}
+
+int PackedKv::copy_to(PackedKv& dst, int capacity, int tokens) const {
+    if (tokens < 0 || tokens > capacity_ || tokens > capacity) return RK_NPU_ERR_PARAM;
+    int result = dst.allocate(domain_, heads_, capacity, channels_, key_);
+    if (result != RK_NPU_OK || !tokens) return result;
+
+    const size_t copied_bytes = blocks(tokens) * channel_blocks_ * TileBytes;
+    const size_t src_stride = token_blocks_ * channel_blocks_ * TileBytes;
+    const size_t dst_stride = dst.token_blocks_ * channel_blocks_ * TileBytes;
+    auto* output = static_cast<uint8_t*>(dst.memory_.vaddr);
+    const auto* input = static_cast<const uint8_t*>(memory_.vaddr);
+    for (int head = 0; head < heads_; ++head) {
+        std::memcpy(output + head * dst_stride, input + head * src_stride, copied_bytes);
+        result = dst.sync(head, 0, tokens);
+        if (result != RK_NPU_OK) return result;
+    }
+    return RK_NPU_OK;
+}
+
+void PackedKv::swap(PackedKv& other) noexcept {
+    using std::swap;
+    swap(domain_, other.domain_);
+    swap(ctx_, other.ctx_);
+    swap(memory_, other.memory_);
+    swap(heads_, other.heads_);
+    swap(capacity_, other.capacity_);
+    swap(channels_, other.channels_);
+    swap(token_blocks_, other.token_blocks_);
+    swap(channel_blocks_, other.channel_blocks_);
+    swap(key_, other.key_);
+}
+
+size_t PackedKv::tile_offset(int head, size_t n, size_t k) const {
+    const size_t token_block = (key_ ? n : k) / KvTile;
+    const size_t channel_block = (key_ ? k : n) / KvTile;
+    return ((size_t(head) * token_blocks_ + token_block) * channel_blocks_ + channel_block) * TileBytes;
+}
+
+void PackedKv::write(int head, int start, int tokens, const uint16_t* rows) {
+    auto* data = static_cast<uint8_t*>(memory_.vaddr);
+    for (int i = 0; i < tokens; ++i) {
+        const size_t token = size_t(start) + i;
+        const auto* row = rows + size_t(i) * channels_;
+        for (size_t channel = 0; channel < size_t(channels_); channel += KvTile) {
+            const size_t count = std::min(KvTile, size_t(channels_) - channel);
+            auto* tile = reinterpret_cast<uint16_t*>(data + tile_offset(
+                head, key_ ? token : channel, key_ ? channel : token));
+            if (key_) {
+                std::copy_n(row + channel, count, tile + (token % KvTile) * KvTile);
+            } else {
+                for (size_t j = 0; j < count; ++j)
+                    tile[j * KvTile + token % KvTile] = row[channel + j];
+            }
+        }
+    }
+}
+
+int PackedKv::sync(int head, int start, int tokens) const {
+    const size_t first = size_t(start) / KvTile;
+    const size_t end = (size_t(start) + tokens + KvTile - 1) / KvTile;
+    const size_t offset = (size_t(head) * token_blocks_ + first) * channel_blocks_ * TileBytes;
+    rk_npu_mem view{};
+    const int result = rk_npu_mem_view(&memory_, offset, (end - first) * channel_blocks_ * TileBytes, &view);
+    return result == RK_NPU_OK ? rk_npu_mem_sync(ctx_, &view, RK_NPU_SYNC_TO_DEVICE) : result;
+}
+
+uint64_t PackedKv::dma_address(int head, size_t n, size_t k) const {
+    return memory_.dma_addr + tile_offset(head, n, k);
+}
+
+bool PackedKv::matches(rk_npu_iommu_domain* domain, int head, int n, int k) const {
+    return domain == domain_ && head >= 0 && head < heads_ && n > 0 && k > 0 &&
+           (key_ ? n <= capacity_ && k == channels_ : k <= capacity_ && n == channels_);
+}
+
+struct Tf32GemmWorkspace::Impl {
+    rk_npu_iommu_domain* domain;
+    int K;
+    TileBuffers buffers;
+};
+
+Tf32GemmWorkspace::~Tf32GemmWorkspace() { delete impl_; }
+
+int Tf32GemmWorkspace::run(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+                           const float* a, const float* b, float* c) {
+    if (!domain || !domain->ctx) return RK_NPU_ERR_PARAM;
+    if (impl_ && (impl_->domain != domain || impl_->K != K)) return RK_NPU_ERR_PARAM;
+    if (!impl_) {
+        impl_ = new (std::nothrow) Impl{domain, K, TileBuffers{domain->ctx}};
+        if (!impl_) return RK_NPU_ERR_NOMEM;
+    }
+    const int result = run_gemm<float, float>(domain, M, N, K, batches, a, b, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::TF32,
+        RK_NPU_FUSE_NONE, nullptr, &impl_->buffers);
+    if (result != RK_NPU_OK) {
+        delete impl_;
+        impl_ = nullptr;
+    }
+    return result;
+}
+
+struct PackedGemmWorkspace::Impl {
+    rk_npu_iommu_domain* domain;
+    TileBuffers buffers;
+};
+
+PackedGemmWorkspace::~PackedGemmWorkspace() { delete impl_; }
+
+int PackedGemmWorkspace::run(rk_npu_iommu_domain* domain, int M, int N, int K,
+                              const uint16_t* a, const PackedKv& b, int head, float* c) {
+    if (!domain || !domain->ctx || M <= 0 || !a || !c || !b.matches(domain, head, N, K) ||
+        uint64_t(M) * K > PTRDIFF_MAX / sizeof(*a) || uint64_t(M) * N > PTRDIFF_MAX / sizeof(*c))
+        return RK_NPU_ERR_PARAM;
+    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
+    if (impl_ && impl_->domain != domain) return RK_NPU_ERR_DOMAIN;
+    if (!impl_) {
+        std::unique_ptr<Impl> prepared(new (std::nothrow) Impl{domain, TileBuffers{domain->ctx}});
+        if (!prepared) return RK_NPU_ERR_NOMEM;
+        const int error = prepare_tile(domain, prepared->buffers, TilePrecision::FP16, TileK, true);
+        if (error != RK_NPU_OK) return error;
+        impl_ = prepared.release();
+    }
+    const int result = run_resident_gemm(impl_->buffers, M, N, K, a, b, head, c);
+    if (result != RK_NPU_OK) {
+        delete impl_;
+        impl_ = nullptr;
+    }
+    return result;
+}
+
+}  // namespace rknpu2_matmul_open::rk3562

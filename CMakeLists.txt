@@ -36,8 +36,14 @@ if(RK_NPU_ENABLE_TRACE)
   target_link_libraries(rk_npu_trace PRIVATE rk_npu_perfetto_sdk)
 endif()
 
+set(RK_NPU_SOC "rk3588" CACHE STRING "Target Rockchip SoC")
+set_property(CACHE RK_NPU_SOC PROPERTY STRINGS rk3588 rk3562)
+if(NOT RK_NPU_SOC MATCHES "^(rk3588|rk3562)$")
+  message(FATAL_ERROR "Unsupported RK_NPU_SOC: ${RK_NPU_SOC}")
+endif()
+
 set(RK_NPU_AARCH64_FP16_FLAGS "")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+if(RK_NPU_SOC STREQUAL "rk3588" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
   check_cxx_compiler_flag("-march=armv8.2-a+fp16" RK_NPU_HAS_ARMV82_FP16_FLAG)
   if(RK_NPU_HAS_ARMV82_FP16_FLAG)
     set(RK_NPU_AARCH64_FP16_FLAGS "-march=armv8.2-a+fp16")
@@ -116,6 +122,13 @@ set(RK_NPU_PUBLIC_HEADERS
   include/rk_npu_mm_tune.h
   include/rk_npu_add_rmsnorm_f16.h)
 
+if(RK_NPU_SOC STREQUAL "rk3562")
+  list(APPEND RK_NPU_SRCS src/rk_npu_rk3562.cpp src/rk_npu_rk3562_attention.cpp
+       src/rk_npu_rk3562_linear.cpp
+       src/rk_npu_rk3562_gdn.cpp)
+  list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h)
+endif()
+
 # ---- the C-ABI shared library (callable like librknnrt.so) ----
 add_library(rk_npu_matmul SHARED ${RK_NPU_SRCS})
 target_include_directories(rk_npu_matmul PUBLIC
@@ -135,7 +148,7 @@ target_link_libraries(rk_npu_matmul_static PUBLIC OpenMP::OpenMP_CXX Threads::Th
 set_property(SOURCE src/rk_npu_gdn_prefill.cpp APPEND PROPERTY COMPILE_OPTIONS -O3 -ffp-contract=off)
 set_property(SOURCE src/rk_npu_w4a8_swiglu.cpp APPEND PROPERTY COMPILE_OPTIONS -O3)
 set_property(SOURCE src/rk_npu_moe_cpu.cpp APPEND PROPERTY COMPILE_OPTIONS -O3)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+if(RK_NPU_SOC STREQUAL "rk3588" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
   set_property(SOURCE src/rk_npu_gdn_prefill.cpp APPEND PROPERTY COMPILE_OPTIONS -mtune=cortex-a76)
 endif()
 if(RK_NPU_ENABLE_TRACE)
@@ -149,6 +162,15 @@ endif()
 # ---- demo executables ----
 add_executable(demo examples/demo.cpp)
 target_link_libraries(demo PRIVATE rk_npu_matmul)
+
+if(RK_NPU_SOC STREQUAL "rk3562")
+  add_executable(test_rk3562_i8 tests/test_rk3562_i8.cpp)
+  target_link_libraries(test_rk3562_i8 PRIVATE rk_npu_matmul)
+  add_executable(test_rk3562_matmul tests/test_rk3562_matmul.cpp)
+  target_link_libraries(test_rk3562_matmul PRIVATE rk_npu_matmul)
+  add_executable(test_rk3562_stateful tests/test_rk3562_stateful.cpp)
+  target_link_libraries(test_rk3562_stateful PRIVATE rk_npu_matmul)
+endif()
 
 add_executable(bench examples/bench.cpp)
 target_link_libraries(bench PRIVATE rk_npu_matmul)

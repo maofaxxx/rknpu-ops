@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cstring>
 #include <omp.h>
-#include <pthread.h>
 #include <sched.h>
 
 namespace rknpu2_matmul_open::tune {
@@ -69,14 +68,14 @@ void pin_openmp_team(uint64_t mask,int threads) {
         const int rank=omp_get_thread_num();
         if(rank<int(cpus.size())) {
             cpu_set_t set;CPU_ZERO(&set);CPU_SET(cpus[size_t(rank)],&set);
-            (void)::pthread_setaffinity_np(::pthread_self(),sizeof(set),&set);
+            (void)::sched_setaffinity(0, sizeof(set), &set);
         }
     }
 }
 bool set_thread_cpu_mask(uint64_t mask) {
     cpu_set_t set;CPU_ZERO(&set);
     for(int c=0;c<64 && c<CPU_SETSIZE;++c) if(mask&(1ull<<c)) CPU_SET(c,&set);
-    return mask && ::pthread_setaffinity_np(::pthread_self(),sizeof(set),&set)==0;
+    return mask && ::sched_setaffinity(0, sizeof(set), &set)==0;
 }
 uint64_t double_bits(double d) { uint64_t b;static_assert(sizeof(b)==sizeof(d));std::memcpy(&b,&d,sizeof(b));return b; }
 double bits_double(uint64_t b) { double d;std::memcpy(&d,&b,sizeof(d));return d; }

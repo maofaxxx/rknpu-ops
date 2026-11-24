@@ -193,6 +193,43 @@ suffix while retaining the prefix and allocated capacity. It requires stable
 softmax, permits truncation to zero, and subsequent appends replace the removed
 suffix. Active length and allocated capacity are available through the cache query API.
 
+## RK3562
+
+Configure with `-DRK_NPU_SOC=rk3562` and use the single-core, domain-0 entry points
+in [rk_npu_rk3562.h](include/rk_npu_rk3562.h). They use the vendor `rknpu` DRM
+driver directly. The RK3588 APIs remain available for their original target.
+
+The RK3562 backend covers INT8, FP16, BF16 and TF32 GEMM/BMM, FP16 ADD/MUL and
+bias/GELU, W8A8, W4A8, integer W4A4, FlatQuant, SwiGLU/FFN, W8/W4 MoE,
+Attention, expanded/absorbed MLA, Add + RMSNorm and Gated DeltaNet. INT4 host
+codes use the INT8 NPU path. For K <= 4096, the NPU fuses FP16 ADD/MUL into GEMM
+and writes FP16 directly. INT8 GEMM uses K tiles up to 8192. Direct GEMM
+submits up to 16 tiles per command chain. Split-K epilogues, GELU, softmax and routing use CPU
+stages. W8/W4 MoE accepts FP32 or INT8 activations with per-token scales.
+
+Attention and MLA offer stateless calls and FP16 KV caches in NPU-visible DDR
+GEM buffers. Caches grow as needed up to the caller-provided capacity. QK/PV tasks read the packed cache directly
+and submit up to 16 FP16 GEMM tiles in one NPU command chain. Split-K partial
+sums use FP32 CPU accumulation. Append packs new tokens and synchronizes only
+their affected 32-token blocks.
+Expanded MLA projects only the new tokens. Gated DeltaNet uses TF32 or
+compensated TF32 NPU products, with FP32 state carried between calls and
+optional CPU Conv/SiLU/QK normalization.
+
+RK3588-style tuning and general-purpose packed-weight interfaces are
+outside the current RK3562 backend. The correctness-first fixed-tile backend
+does not carry RK3588 performance guarantees.
+
+With the board's NPU render node (adjust it for the target image):
+
+```sh
+cmake --build build --target test_rk3562_i8 test_rk3562_matmul test_rk3562_stateful
+./build/test_rk3562_i8 /dev/dri/renderD129
+./build/test_rk3562_matmul /dev/dri/renderD129
+./build/test_rk3562_stateful /dev/dri/renderD129
+```
+
+
 ## Build on RK3588
 
 Requirements: Linux with a compatible Rockchip `rknpu` DRM driver, CMake 3.16+,

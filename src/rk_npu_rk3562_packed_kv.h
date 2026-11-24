@@ -1,0 +1,55 @@
+#ifndef RK_NPU_RK3562_PACKED_KV_H
+#define RK_NPU_RK3562_PACKED_KV_H
+
+#include "rk_npu_common.h"
+
+namespace rknpu2_matmul_open::rk3562 {
+
+constexpr size_t KvTile = 32;
+
+// Token blocks are outermost, so an append syncs a contiguous range per head.
+class PackedKv {
+public:
+    PackedKv() = default;
+    ~PackedKv();
+    PackedKv(const PackedKv&) = delete;
+    PackedKv& operator=(const PackedKv&) = delete;
+
+    int allocate(rk_npu_iommu_domain* domain, int heads, int capacity, int channels, bool key);
+    int copy_to(PackedKv& dst, int capacity, int tokens) const;
+    void swap(PackedKv& other) noexcept;
+    void write(int head, int start, int tokens, const uint16_t* rows);
+    int sync(int head, int start, int tokens) const;
+    uint64_t dma_address(int head, size_t n, size_t k) const;
+    bool matches(rk_npu_iommu_domain* domain, int head, int n, int k) const;
+
+private:
+    size_t tile_offset(int head, size_t n, size_t k) const;
+
+    rk_npu_iommu_domain* domain_ = nullptr;
+    rk_npu_ctx* ctx_ = nullptr;
+    rk_npu_mem memory_{};
+    int heads_ = 0, capacity_ = 0, channels_ = 0;
+    size_t token_blocks_ = 0, channel_blocks_ = 0;
+    bool key_ = false;
+};
+
+// Mutable tile scratch, private to one serialized cache. Buffers are
+// allocated lazily and reused across heads and between QK and PV.
+class PackedGemmWorkspace {
+public:
+    PackedGemmWorkspace() = default;
+    ~PackedGemmWorkspace();
+    PackedGemmWorkspace(const PackedGemmWorkspace&) = delete;
+    PackedGemmWorkspace& operator=(const PackedGemmWorkspace&) = delete;
+
+    int run(rk_npu_iommu_domain* domain, int M, int N, int K,
+            const uint16_t* a, const PackedKv& b, int head, float* c);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+}  // namespace rknpu2_matmul_open::rk3562
+#endif
