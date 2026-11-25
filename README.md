@@ -220,6 +220,25 @@ RK3588-style tuning and general-purpose packed-weight interfaces are
 outside the current RK3562 backend. The correctness-first fixed-tile backend
 does not carry RK3588 performance guarantees.
 
+### Standalone FP16 ADD and MUL
+
+The compact-buffer APIs in [rk_npu_rk3562_ops.h](include/rk_npu_rk3562_ops.h)
+submit one DPU/RDMA task per complete 512-element block. The task treats the
+block as a 16-by-32 FP16 surface and reads both operands from device memory.
+Short tails, exceptional FP16 values, and unavailable device execution use
+the CPU path.
+
+The register sequence was verified by capturing standalone ADD and MUL graphs
+run by the vendor runtime on an RK3562. The official MatMul API capture was a
+separate GEMM reference. The direct implementation binds its own DMA buffers
+and submits through the rknpu DRM driver.
+
+Board validation with `test_rk3562_ops` covered 511, 512, 513, 1057 and 4097
+elements. ADD and MUL matched the CPU reference bit for bit, and the submit
+trace confirmed 24 DPU tasks across those cases. Matmul and stateful
+regressions passed on the same board.
+
+
 With the board's NPU render node (adjust it for the target image):
 
 ```sh

@@ -9,9 +9,8 @@ extern "C" {
 
 /* Small non-GEMM operator set for the RK3562 pipeline.  Every entry follows
  * the CPU prepare -> NPU (where the 3562 datapath is validated) -> CPU
- * finalize order.  The current NPU stage is row reduction; the remaining
- * entries use the CPU/NEON stage until the corresponding 3562 DPU/RDMA
- * program is available.  All operate on compact row-major buffers and
+ * finalize order. The NPU handles complete FP16 ADD/MUL tiles and row sum.
+ * ADD/MUL tails and other operators use the CPU.  All operate on compact row-major buffers and
  * validate ranges; buffers must not overlap unless stated. */
 
 /* Elementwise FP16 add/multiply/scale. */

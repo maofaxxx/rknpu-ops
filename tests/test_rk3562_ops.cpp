@@ -50,6 +50,21 @@ int main() {
         ok &= c[i] == float_to_half(half_to_float(a[i]) * half_to_float(b[i]));
     check(rc == RK_NPU_OK && ok, "mul_f16");
 
+    for (int count : {511, 512, 513, 1057, 4097}) {
+        std::vector<uint16_t> lhs(count), rhs(count), actual(count), expected(count);
+        for (int i = 0; i < count; ++i) {
+            lhs[i] = uint16_t(i * 9911);
+            rhs[i] = uint16_t(i * 5119 + 2191);
+        }
+        for (auto op : {rk_npu_rk3562_add_f16, rk_npu_rk3562_mul_f16}) {
+            const int host = op(nullptr, count, lhs.data(), rhs.data(), expected.data());
+            const int device = op(domain, count, lhs.data(), rhs.data(), actual.data());
+            std::printf("ADD/MUL count=%d\n", count);
+            check(host == RK_NPU_OK && device == RK_NPU_OK && actual == expected,
+                  op == rk_npu_rk3562_add_f16 ? "add_f16 wide/tail" : "mul_f16 wide/tail");
+        }
+    }
+
     rc = rk_npu_rk3562_scale_f16(domain, int(a.size()), a.data(), -0.375f, c.data());
     ok = true;
     for (size_t i = 0; i < a.size(); ++i)
