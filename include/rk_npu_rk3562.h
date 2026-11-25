@@ -268,6 +268,8 @@ int rk_npu_rk3562_gemm_plan_pack_b(rk_npu_rk3562_gemm_plan* plan,
                                    const uint16_t* b);
 int rk_npu_rk3562_gemm_plan_run(rk_npu_rk3562_gemm_plan* plan, int M,
                                 const uint16_t* a, float* c);
+int rk_npu_rk3562_gemm_plan_run_device(rk_npu_rk3562_gemm_plan* plan, int M,
+                                       const uint16_t* a);
 void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan);
 
 /* Three B execution modes for the same plan.  run_host() packs B into the
@@ -308,6 +310,21 @@ int rk_npu_rk3562_gemm_run_packed(rk_npu_rk3562_gemm_plan* plan, int M,
                                   const uint16_t* a,
                                   const rk_npu_rk3562_packed_b* packed_b,
                                   float* c);
+/* Device-output variant for a wide (full-N/full-K) plan.  It runs the same
+ * GEMM but leaves FP32 C in the plan's internal buffer instead of copying it
+ * to host memory.  The buffer is row-major with N columns and
+ * plan_output_rows() rows (M padded up to the plan's A chunk); consume it
+ * before the next run.  It is left device-resident without a CPU cache
+ * sync: call rk_npu_mem_sync(FROM_DEVICE) before reading it, or pass it
+ * directly to another NPU task.  Returns RK_NPU_ERR_PARAM for non-wide
+ * plans. */
+int rk_npu_rk3562_gemm_run_packed_device(rk_npu_rk3562_gemm_plan* plan, int M,
+                                         const uint16_t* a,
+                                         const rk_npu_rk3562_packed_b* packed_b);
+const rk_npu_mem* rk_npu_rk3562_gemm_plan_output_mem(
+    const rk_npu_rk3562_gemm_plan* plan);
+int rk_npu_rk3562_gemm_plan_output_rows(
+    const rk_npu_rk3562_gemm_plan* plan);
 int rk_npu_rk3562_gemm_run_device_b(rk_npu_rk3562_gemm_plan* plan, int M,
                                     const uint16_t* a, const rk_npu_mem* b,
                                     float* c);

@@ -216,6 +216,15 @@ with bit-identical output to the tiled path. `cfg.wide=1` forces the wide
 schedule even when explicit tiles are supplied, `cfg.wide=-1` keeps the
 fixed-tile path, and `RK_NPU_GEMM_NO_WIDE=1` disables it globally.
 
+Wide plans also expose a device-output run (`gemm_plan_run_device`) that
+leaves FP32 C in the plan's NPU buffer instead of copying it to host memory.
+The buffer is row-major with N columns and `gemm_plan_output_rows()` rows
+(M padded to the A chunk); it is not CPU-synced, so sync it before reading or
+pass it directly to another NPU task. On the board this removes the 4-8 MiB
+C copy and the cache sync: 512x4096x1024 drops from about 24 ms to 15.6 ms
+against 13.4 ms for `rknn_matmul_run`, and 2688x768x256 from 10.1 ms to
+7.7 ms against 5.2 ms.
+
 Attention and MLA offer stateless calls and FP16 KV caches in NPU-visible DDR
 GEM buffers. Caches grow as needed up to the caller-provided capacity. QK/PV tasks read the packed cache directly
 and submit up to 16 FP16 GEMM tiles in one NPU command chain. Split-K partial
