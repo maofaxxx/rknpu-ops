@@ -1,5 +1,6 @@
 #include "rk_npu_rk3562.h"
 #include "rk_npu_rk3562_packed_kv.h"
+#include "rk_npu_rk3562_gemm.h"
 #include "rk_npu_half_bits.h"
 #include "rk_npu_internal.h"
 
@@ -10,11 +11,43 @@
 #include <new>
 #include <vector>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define RK_NPU_ATTENTION_NEON 1
+#endif
+
 namespace {
 
 using rknpu2_matmul_open::rk3562::KvTile;
 using rknpu2_matmul_open::rk3562::PackedKv;
 using rknpu2_matmul_open::rk3562::PackedGemmWorkspace;
+
+#if defined(RK_NPU_ATTENTION_NEON)
+/* Range reduction x = n*ln2 + r, |r| <= ln2/2, degree-7 Taylor polynomial.
+ * Only used for post-max softmax scores in [-80, 0], where the relative
+ * error is below 1e-6; probabilities are rounded to FP16 afterwards. */
+inline float32x4_t exp4(float32x4_t x) {
+    x = vmaxq_f32(x, vdupq_n_f32(-80.0f));
+    float32x4_t fx = vaddq_f32(vmulq_n_f32(x, 1.4426950408889634f), vdupq_n_f32(0.5f));
+    int32x4_t ni = vcvtq_s32_f32(fx);
+    float32x4_t nf = vcvtq_f32_s32(ni);
+    nf = vsubq_f32(nf, vbslq_f32(vcltq_f32(fx, nf), vdupq_n_f32(1.0f), vdupq_n_f32(0.0f)));
+    ni = vcvtq_s32_f32(nf);
+    float32x4_t r = vsubq_f32(x, vmulq_n_f32(nf, 0.693145751953125f));
+    r = vsubq_f32(r, vmulq_n_f32(nf, 1.428606765330187e-6f));
+    float32x4_t p = vdupq_n_f32(1.0f / 5040.0f);
+    p = vaddq_f32(vdupq_n_f32(1.0f / 720.0f), vmulq_f32(r, p));
+    p = vaddq_f32(vdupq_n_f32(1.0f / 120.0f), vmulq_f32(r, p));
+    p = vaddq_f32(vdupq_n_f32(1.0f / 24.0f), vmulq_f32(r, p));
+    p = vaddq_f32(vdupq_n_f32(1.0f / 6.0f), vmulq_f32(r, p));
+    p = vaddq_f32(vdupq_n_f32(0.5f), vmulq_f32(r, p));
+    p = vaddq_f32(vdupq_n_f32(1.0f), vmulq_f32(r, p));
+    p = vaddq_f32(vdupq_n_f32(1.0f), vmulq_f32(r, p));
+    const int32x4_t bits = vshlq_n_s32(vaddq_s32(ni, vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(bits));
+}
+#endif
+
 
 struct AttentionScratch {
     PackedGemmWorkspace gemm;
@@ -69,7 +102,6 @@ int attention(
         return RK_NPU_ERR_PARAM;
     if (scale == 0) scale = 1.0f / std::sqrt(float(dim));
 
-    std::vector<uint16_t> kt(resident ? 0 : head_k);
     AttentionScratch local;
     auto& buffers = scratch ? *scratch : local;
     auto& probs = buffers.probs;
@@ -80,19 +112,14 @@ int attention(
 
     for (int group = 0; group < kv_heads; ++group) {
         const auto* value = resident ? nullptr : v + size_t(group) * head_v;
-        if (!resident) {
-            const auto* key = k + size_t(group) * head_k;
-            for (int s = 0; s < keys; ++s)
-                for (int d = 0; d < dim; ++d)
-                    kt[size_t(d) * keys + s] = key[size_t(s) * dim + d];
-        }
+        const auto* key = resident ? nullptr : k + size_t(group) * head_k;
 
         for (int h = 0; h < heads_per_group; ++h) {
             const size_t head = size_t(group * heads_per_group + h);
             int rc = resident ? buffers.gemm.run(domain, queries, keys, dim,
                 q + head * head_q, *packed_key, first_head + group, scores.data()) :
-                rk_npu_rk3562_f16f16f32(domain, queries, keys, dim, 1,
-                                              q + head * head_q, kt.data(), scores.data());
+                rknpu2_matmul_open::rk3562::f16f16f32_transpose_b(
+                    domain, queries, keys, dim, q + head * head_q, key, scores.data());
             if (rc != RK_NPU_OK) return rc;
             for (int t = 0; t < queries; ++t) {
                 auto* row = scores.data() + size_t(t) * keys;
@@ -113,7 +140,19 @@ int attention(
                     continue;
                 }
                 float total = 0;
-                for (int s = 0; s < keys; ++s) {
+                int s = 0;
+#if defined(RK_NPU_ATTENTION_NEON)
+                for (; s + 4 <= keys; s += 4) {
+                    const float32x4_t shifted =
+                        vsubq_f32(vld1q_f32(row + s), vdupq_n_f32(max_score));
+                    const uint32x4_t dead = vcltq_f32(shifted, vdupq_n_f32(-1.0e30f));
+                    float32x4_t value = exp4(shifted);
+                    value = vbslq_f32(dead, vdupq_n_f32(0.0f), value);
+                    vst1q_f32(row + s, value);
+                    total += vaddvq_f32(value);
+                }
+#endif
+                for (; s < keys; ++s) {
                     row[s] = std::exp(row[s] - max_score);
                     total += row[s];
                 }

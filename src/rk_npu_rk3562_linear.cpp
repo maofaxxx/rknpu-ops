@@ -29,17 +29,20 @@ int quantize_i4(float value, float scale) {
 }
 }  // namespace
 
-extern "C" int rk_npu_rk3562_flatquant_f32(
+int flatquant_f32_impl(
     rk_npu_iommu_domain* domain, int M, int N, int K, const float* a, const int8_t* b,
-    const float* w_scale, const rk_npu_w4a4_transform* transform, float* c) try {
-    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || !b || !w_scale || !c ||
+    const float* w_scale, const rk_npu_w4a4_transform* transform,
+    const rk_npu_rk3562_quant_b* packed, float* c) {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || (!b && !packed) ||
+        !w_scale || !c ||
         uint64_t(M) * K > PTRDIFF_MAX / sizeof(float) ||
         uint64_t(M) * N > PTRDIFF_MAX / sizeof(float) || uint64_t(K) * N > PTRDIFF_MAX)
         return RK_NPU_ERR_PARAM;
     for (int n = 0; n < N; ++n)
         if (!valid_scale(w_scale[n])) return RK_NPU_ERR_PARAM;
     if (!std::all_of(a, a + size_t(M) * K, [](float value) { return std::isfinite(value); }) ||
-        !std::all_of(b, b + size_t(K) * N, [](int8_t code) { return code >= -8 && code <= 7; }))
+        (b && !std::all_of(b, b + size_t(K) * N,
+                           [](int8_t code) { return code >= -8 && code <= 7; })))
         return RK_NPU_ERR_PARAM;
 
     float neg_clip = 1.0f, pos_clip = 1.0f;
@@ -105,6 +108,9 @@ extern "C" int rk_npu_rk3562_flatquant_f32(
             codes[index] = int8_t(quantize_i4(value_at(index), scale));
         }
     }
+    if (packed)
+        return rknpu2_matmul_open::rk3562::i4_codes_packed(
+            domain, M, N, K, codes.data(), scales.data(), w_scale, packed, c);
     std::vector<int32_t> sums(size_t(M)*N);
     const int result = rk_npu_rk3562_i4i4i32(domain, M, N, K, codes.data(), b, sums.data());
     if (result != RK_NPU_OK) return result;
@@ -112,6 +118,21 @@ extern "C" int rk_npu_rk3562_flatquant_f32(
         for (int n = 0; n < N; ++n)
             c[size_t(m)*N+n] = (float(sums[size_t(m)*N+n]) * scales[m]) * w_scale[n];
     return RK_NPU_OK;
+}
+
+extern "C" int rk_npu_rk3562_flatquant_f32(
+    rk_npu_iommu_domain* domain, int M, int N, int K, const float* a, const int8_t* b,
+    const float* w_scale, const rk_npu_w4a4_transform* transform, float* c) try {
+    return flatquant_f32_impl(domain, M, N, K, a, b, w_scale, transform, nullptr, c);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_flatquant_f32_packed(
+    rk_npu_iommu_domain* domain, int M, int N, int K, const float* a,
+    const rk_npu_rk3562_quant_b* packed, const float* w_scale,
+    const rk_npu_w4a4_transform* transform, float* c) try {
+    return flatquant_f32_impl(domain, M, N, K, a, nullptr, w_scale, transform, packed, c);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
@@ -163,6 +184,25 @@ extern "C" int rk_npu_rk3562_flatquant_f16(
     std::transform(a, a + input.size(), input.begin(), half_to_float);
     const int result = rk_npu_rk3562_flatquant_f32(domain, M, N, K, input.data(), b,
                                                   w_scale, transform, output.data());
+    if (result != RK_NPU_OK) return result;
+    std::transform(output.begin(), output.end(), c, float_to_half);
+    return RK_NPU_OK;
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_flatquant_f16_packed(
+    rk_npu_iommu_domain* domain, int M, int N, int K, const uint16_t* a,
+    const rk_npu_rk3562_quant_b* packed, const float* w_scale,
+    const rk_npu_w4a4_transform* transform, uint16_t* c) try {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || !packed || !w_scale || !c ||
+        uint64_t(M) * K > PTRDIFF_MAX / sizeof(float) ||
+        uint64_t(M) * N > PTRDIFF_MAX / sizeof(float) || uint64_t(K) * N > PTRDIFF_MAX)
+        return RK_NPU_ERR_PARAM;
+    std::vector<float> input(size_t(M) * K), output(size_t(M) * N);
+    std::transform(a, a + input.size(), input.begin(), half_to_float);
+    const int result = rk_npu_rk3562_flatquant_f32_packed(
+        domain, M, N, K, input.data(), packed, w_scale, transform, output.data());
     if (result != RK_NPU_OK) return result;
     std::transform(output.begin(), output.end(), c, float_to_half);
     return RK_NPU_OK;

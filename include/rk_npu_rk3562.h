@@ -96,6 +96,21 @@ rk_npu_rk3562_quant_b* rk_npu_rk3562_quant_b_create(
     rk_npu_iommu_domain* domain, int N, int K, int weight_bits, int k_tile, int tile_n);
 int rk_npu_rk3562_quant_b_upload(rk_npu_rk3562_quant_b* packed_b, const int8_t* B);
 void rk_npu_rk3562_quant_b_free(rk_npu_rk3562_quant_b* packed_b);
+
+/* Metadata and host round-trip for resident weights.  export writes exactly
+ * info.bytes; import restores a handle from those bytes (for example to page
+ * expert slots in and out of device memory).  The packed bytes are bound to
+ * the handle's N, K, weight_bits and tile geometry. */
+typedef struct {
+    int N, K, weight_bits;
+    size_t tile_n, tile_k;
+    size_t segments;
+    size_t bytes;
+} rk_npu_rk3562_quant_b_info;
+int rk_npu_rk3562_quant_b_info_get(const rk_npu_rk3562_quant_b* packed_b,
+                                   rk_npu_rk3562_quant_b_info* info);
+int rk_npu_rk3562_quant_b_export(const rk_npu_rk3562_quant_b* packed_b, void* host);
+int rk_npu_rk3562_quant_b_import(rk_npu_rk3562_quant_b* packed_b, const void* host);
 int rk_npu_rk3562_quant_f32_packed(rk_npu_iommu_domain* domain, int M, int N, int K,
                                    int weight_bits, const float* A, const float* A_scale,
                                    const rk_npu_rk3562_quant_b* B, const float* B_scale,
@@ -316,6 +331,16 @@ int rk_npu_rk3562_flatquant_f32(rk_npu_iommu_domain* domain, int M, int N, int K
 int rk_npu_rk3562_flatquant_f16(rk_npu_iommu_domain* domain, int M, int N, int K,
                                const uint16_t* A, const int8_t* B, const float* weight_scale,
                                const rk_npu_w4a4_transform* transform, uint16_t* C);
+
+/* FlatQuant with resident packed INT4-range weights. */
+int rk_npu_rk3562_flatquant_f32_packed(
+    rk_npu_iommu_domain* domain, int M, int N, int K, const float* A,
+    const rk_npu_rk3562_quant_b* B, const float* weight_scale,
+    const rk_npu_w4a4_transform* transform, float* C);
+int rk_npu_rk3562_flatquant_f16_packed(
+    rk_npu_iommu_domain* domain, int M, int N, int K, const uint16_t* A,
+    const rk_npu_rk3562_quant_b* B, const float* weight_scale,
+    const rk_npu_w4a4_transform* transform, uint16_t* C);
 
 /* Compact M x D FP16. NPU computes squared sums and adds the residual for
  * larger calls. CPU handles small residual adds and applies normalization

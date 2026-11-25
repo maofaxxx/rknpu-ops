@@ -91,6 +91,52 @@ bool packed_guards(rk_npu_iommu_domain* domain) {
     return rejected && uploaded && wrong_bits && wrong_shape;
 }
 
+bool packed_roundtrip(rk_npu_iommu_domain* domain) {
+    constexpr int M = 3, N = 40, K = 33;
+    std::vector<float> a(size_t(M) * K), scales_b(N, 0.0078125f), c1(size_t(M) * N), c2(c1.size());
+    std::vector<int8_t> b(size_t(K) * N);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = float(int(i * 19 % 29) - 14) / 8;
+    for (size_t i = 0; i < b.size(); ++i) b[i] = int8_t(int(i * 7 % 16) - 8);
+    auto* first = rk_npu_rk3562_quant_b_create(domain, N, K, 4, 0, 0);
+    auto* second = rk_npu_rk3562_quant_b_create(domain, N, K, 4, 0, 0);
+    if (!first || !second) return false;
+    rk_npu_rk3562_quant_b_info info{};
+    bool ok = rk_npu_rk3562_quant_b_upload(first, b.data()) == RK_NPU_OK &&
+              rk_npu_rk3562_quant_b_info_get(first, &info) == RK_NPU_OK &&
+              info.N == N && info.K == K && info.weight_bits == 4 && info.bytes > 0 &&
+              rk_npu_rk3562_quant_f32_packed(domain, M, N, K, 4, a.data(), nullptr, first,
+                                             scales_b.data(), c1.data()) == RK_NPU_OK;
+    std::vector<uint8_t> host(info.bytes);
+    ok &= rk_npu_rk3562_quant_b_export(first, host.data()) == RK_NPU_OK &&
+          rk_npu_rk3562_quant_b_import(second, host.data()) == RK_NPU_OK &&
+          rk_npu_rk3562_quant_f32_packed(domain, M, N, K, 4, a.data(), nullptr, second,
+                                         scales_b.data(), c2.data()) == RK_NPU_OK &&
+          c1 == c2;
+    rk_npu_rk3562_quant_b_free(first);
+    rk_npu_rk3562_quant_b_free(second);
+    return ok;
+}
+
+bool flatquant_roundtrip(rk_npu_iommu_domain* domain) {
+    constexpr int M = 5, N = 7, K = 33;
+    std::vector<float> a(size_t(M) * K), w_scale(N, 0.0625f);
+    std::vector<int8_t> b(size_t(K) * N);
+    std::vector<float> c1(size_t(M) * N), c2(c1.size());
+    for (size_t i = 0; i < a.size(); ++i) a[i] = float(int(i * 13 % 29) - 14) / 16;
+    for (size_t i = 0; i < b.size(); ++i) b[i] = int8_t(int(i * 7 % 16) - 8);
+    auto* packed = rk_npu_rk3562_quant_b_create(domain, N, K, 4, 0, 0);
+    if (!packed || rk_npu_rk3562_quant_b_upload(packed, b.data()) != RK_NPU_OK) {
+        if (packed) rk_npu_rk3562_quant_b_free(packed);
+        return false;
+    }
+    int rc = rk_npu_rk3562_flatquant_f32(domain, M, N, K, a.data(), b.data(), w_scale.data(),
+                                         nullptr, c1.data());
+    rc |= rk_npu_rk3562_flatquant_f32_packed(domain, M, N, K, a.data(), packed,
+                                             w_scale.data(), nullptr, c2.data());
+    rk_npu_rk3562_quant_b_free(packed);
+    return rc == RK_NPU_OK && c1 == c2;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -117,6 +163,8 @@ int main(int argc, char** argv) {
         }
     check(ok, "packed W4/W8 quant matches host weights");
     check(packed_guards(domain), "packed weight guards");
+    check(packed_roundtrip(domain), "packed weight info/export/import");
+    check(flatquant_roundtrip(domain), "packed FlatQuant matches host weights");
 
     constexpr int M = 3, K = 35, H = 23, N = 9;
     std::vector<float> a(M * K), scales_gu(H * 2, 0.125f), scales_down(N, 0.0625f);

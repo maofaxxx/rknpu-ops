@@ -12,8 +12,13 @@ int main(void) {
     (void)rk_npu_rk3562_quant_b_create;
     (void)rk_npu_rk3562_quant_b_upload;
     (void)rk_npu_rk3562_quant_b_free;
+    (void)rk_npu_rk3562_quant_b_info_get;
+    (void)rk_npu_rk3562_quant_b_export;
+    (void)rk_npu_rk3562_quant_b_import;
     (void)rk_npu_rk3562_quant_f32_packed;
     (void)rk_npu_rk3562_quant_f16_packed;
+    (void)rk_npu_rk3562_flatquant_f32_packed;
+    (void)rk_npu_rk3562_flatquant_f16_packed;
     (void)rk_npu_rk3562_w4a8_swiglu_packed;
     (void)rk_npu_rk3562_w4a8_ffn_packed;
     (void)rk_npu_rk3562_moe_workspace_create;
