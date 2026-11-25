@@ -52,10 +52,10 @@ int rk_npu_rk3562_bf16bf16bf16(rk_npu_iommu_domain* domain, int M, int N, int K,
  */
 int rk_npu_rk3562_tf32tf32f32(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                              const float* A, const float* B, float* C);
-/* For K <= k_tile_cap(FP16) (256 on the 256x128 path), the NPU applies
- * optional multiply/add and writes FP16 directly.  For larger K, the CPU
- * accumulates FP32 partials in K order and applies the epilogue once.
- * For a fused operation, operand has the same shape and layout as C.
+/* For K <= k_tile_cap(FP16) (256 on the 256x128 path) and N <= 8, the NPU
+ * applies optional multiply/add and writes FP16 directly.  Wider N or larger
+ * K accumulate FP32 partials in K order on the CPU and round once.  For a
+ * fused operation, operand has the same shape and layout as C.
  */
 int rk_npu_rk3562_f16f16f16(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                            const uint16_t* A, const uint16_t* B, rk_npu_fuse_op op,

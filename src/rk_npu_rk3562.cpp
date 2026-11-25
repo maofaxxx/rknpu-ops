@@ -573,7 +573,7 @@ int run_resident_gemm(TileBuffers& buffers, int M, int N, int K,
     return RK_NPU_OK;
 }
 
-// FP16 DPU output and ERDMA operands use the same surface layout.
+// FP16 DPU input packing uses tight 8-channel surfaces.
 size_t half_surface_offset(size_t row, size_t col, size_t tile_m = TileM) {
     return (col / HalfSurfaceChannels * tile_m + row) * HalfSurfaceChannels + col % HalfSurfaceChannels;
 }
@@ -1325,7 +1325,10 @@ extern "C" int rk_npu_rk3562_f16f16f16(
         if (op == RK_NPU_FUSE_ADD) value += rknpu2_matmul_open::bits::half_to_float(operand[index]);
         return rknpu2_matmul_open::bits::float_to_half(value);
     };
-    if (K <= int(k_tile_cap(TilePrecision::FP16)))
+    // The DPU FP16 output cube only emits one eight-channel surface per
+    // elementwise pass; wider N must use the FP32 accumulator with a single
+    // CPU rounding instead of the truncated half-output layout.
+    if (K <= int(k_tile_cap(TilePrecision::FP16)) && N <= 8)
         return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, a, b, c,
             epilogue, TilePrecision::FP16, op, op == RK_NPU_FUSE_NONE ? nullptr : operand);
     return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c, epilogue);
@@ -1335,32 +1338,9 @@ extern "C" int rk_npu_rk3562_f16_gelu(
     rk_npu_iommu_domain* domain, int M, int N, int K,
     const uint16_t* a, const uint16_t* b, const float* bias, uint16_t* c) {
     if (!bias) return RK_NPU_ERR_PARAM;
-    if (domain && domain->ctx && domain->id == 0 && a && b && c &&
-        M > 0 && N > 0 && K > 0 && K <= int(k_tile_cap(TilePrecision::FP16)) &&
-        uint64_t(M) * K <= PTRDIFF_MAX / sizeof(*a) && uint64_t(N) * K <= PTRDIFF_MAX / sizeof(*b)) {
-        // The LUT input is scaled by 4096 before indexing. Preserve the CPU
-        // epilogue for exceptional values or sums outside the integer carrier.
-        const auto max_half = [](const uint16_t* values, size_t count) {
-            uint16_t max_bits = 0;
-            for (size_t i = 0; i < count; ++i)
-                max_bits = std::max(max_bits, uint16_t(values[i] & 0x7fff));
-            return max_bits >= 0x7c00 ? std::numeric_limits<float>::infinity() :
-                rknpu2_matmul_open::bits::half_to_float(max_bits);
-        };
-        float max_bias = 0;
-        for (int col = 0; col < N; ++col) {
-            if (!std::isfinite(bias[col])) {
-                max_bias = std::numeric_limits<float>::infinity();
-                break;
-            }
-            max_bias = std::max(max_bias, std::abs(bias[col]));
-        }
-        if (double(max_half(a, size_t(M) * K)) * max_half(b, size_t(N) * K) * K + max_bias < 262144.0)
-            return run_gemm<uint16_t, float>(domain, M, N, K, 1, a, b, c,
-                [](float value, size_t, size_t) {
-                    return rknpu2_matmul_open::bits::float_to_half(value / GeluScale);
-                }, TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, nullptr, false, bias);
-    }
+    // The DPU GELU LUT is inaccurate for small negative sums (it can return
+    // O(1) where the tanh GELU is near zero), so keep the tanh epilogue on
+    // the CPU until that table is corrected.
     return run_gemm<uint16_t, float>(domain, M, N, K, 1, a, b, c,
         [bias](float value, size_t, size_t col) {
             const float x = value + bias[col];
@@ -2082,47 +2062,6 @@ int gram_fp16(rk_npu_iommu_domain* domain, int rows, int columns, const uint16_t
     return run_gemm<uint16_t, float>(domain, rows, rows, columns, 1, a, a, c,
         [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
         RK_NPU_FUSE_NONE, nullptr, nullptr, true);
-}
-
-int add_fp16(rk_npu_iommu_domain* domain, size_t elements, const uint16_t* a,
-             const uint16_t* b, uint16_t* c) {
-    if (!domain || !domain->ctx || !elements || !a || !b || !c) return RK_NPU_ERR_PARAM;
-    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
-    constexpr size_t tile_elements = TileM * TileN;
-    const size_t tiles = (elements + tile_elements - 1) / tile_elements;
-    const size_t slots = std::min(ChainSlots, tiles);
-    TileBuffers buffers{domain->ctx};
-    int rc = prepare_tile(domain, buffers, TilePrecision::FP16, TileK, false,
-                          true, RK_NPU_FUSE_ADD, slots, true);
-    if (rc != RK_NPU_OK) return rc;
-    for (size_t first = 0; first < tiles; first += slots) {
-        const size_t count = std::min(slots, tiles - first);
-        for (size_t i = 0; i < count; ++i) {
-            const size_t offset = (first + i) * tile_elements;
-            const size_t active = std::min(elements - offset, tile_elements);
-            auto* input = static_cast<uint16_t*>(buffers.a.vaddr) + i * tile_elements * 2;
-            if (active != tile_elements) std::fill_n(input, tile_elements * 2, uint16_t(0));
-            for (size_t j = 0; j < active; j += HalfSurfaceChannels) {
-                const size_t native = half_surface_offset(j / TileN, j % TileN);
-                const size_t span = std::min(active - j, HalfSurfaceChannels);
-                std::copy_n(a + offset + j, span, input + native);
-                std::copy_n(b + offset + j, span, input + tile_elements + native);
-            }
-        }
-        rc = submit_chain(buffers, count);
-        if (rc != RK_NPU_OK) return rc;
-        for (size_t i = 0; i < count; ++i) {
-            const size_t offset = (first + i) * tile_elements;
-            const size_t active = std::min(elements - offset, tile_elements);
-            const auto* out = reinterpret_cast<const uint16_t*>(
-                static_cast<const char*>(buffers.c.vaddr) + i * TileOutputBytes);
-            for (size_t j = 0; j < active; j += HalfSurfaceChannels) {
-                const size_t native = half_surface_offset(j / TileN, j % TileN);
-                std::copy_n(out + native, std::min(active - j, HalfSurfaceChannels), c + offset + j);
-            }
-        }
-    }
-    return RK_NPU_OK;
 }
 
 struct Tf32GemmWorkspace::Impl {

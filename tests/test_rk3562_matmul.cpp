@@ -32,20 +32,22 @@ bool fp16_cases(rk_npu_iommu_domain* domain, int M, int K, int N, int batches) {
                         half_to_float(b[(size_t(batch) * K + k) * N + n]);
 
     const int rc = rk_npu_rk3562_f16f16f32(domain, M, N, K, batches, a.data(), b.data(), c.data());
-    if (rc || c != expected) {
-        const auto mismatch = std::mismatch(c.begin(), c.end(), expected.begin());
-        if (mismatch.first != c.end())
+    if (rc) return false;
+    for (size_t i = 0; i < c.size(); ++i) {
+        // The DPU reduces within a K tile in hardware order; allow the last
+        // FP32 ulp while still catching real layout/accumulation errors.
+        if (std::abs(double(c[i]) - expected[i]) > 1e-6 * (1 + std::abs(double(expected[i])))) {
             std::fprintf(stderr, "FP16 M=%d K=%d N=%d B=%d rc=%d: C[%zu]=%g expected=%g\n",
-                         M, K, N, batches, rc, size_t(mismatch.first - c.begin()),
-                         *mismatch.first, *mismatch.second);
-        return false;
+                         M, K, N, batches, rc, i, c[i], expected[i]);
+            return false;
+        }
     }
     for (auto op : {RK_NPU_FUSE_NONE, RK_NPU_FUSE_MUL, RK_NPU_FUSE_ADD}) {
         if (rk_npu_rk3562_f16f16f16(domain, M, N, K, batches, a.data(), b.data(), op,
                                       op == RK_NPU_FUSE_NONE ? nullptr : operand.data(), half.data()))
             return false;
         for (size_t i = 0; i < half.size(); ++i) {
-            float value = expected[i];
+            float value = c[i];
             if (op == RK_NPU_FUSE_MUL) value *= half_to_float(operand[i]);
             if (op == RK_NPU_FUSE_ADD) value += half_to_float(operand[i]);
             if (half[i] != float_to_half(value)) return false;
@@ -54,7 +56,7 @@ bool fp16_cases(rk_npu_iommu_domain* domain, int M, int K, int N, int batches) {
     if (rk_npu_rk3562_f16_gelu(domain, M, N, K, a.data(), b.data(), bias.data(), half.data()))
         return false;
     for (size_t i = 0; i < size_t(M) * N; ++i) {
-        const double x = expected[i] + bias[i % N];
+        const double x = c[i] + bias[i % N];
         const double ref = 0.5 * x * (1 + std::tanh(std::sqrt(2.0 / std::acos(-1.0)) *
                                                  (x + 0.044715 * x * x * x)));
         if (std::abs(half_to_float(half[i]) - ref) > 0.001 * (1 + std::abs(ref))) return false;

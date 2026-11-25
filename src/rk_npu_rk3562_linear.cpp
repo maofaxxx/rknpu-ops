@@ -125,17 +125,12 @@ extern "C" int rk_npu_rk3562_add_rmsnorm_f16(
     constexpr int RowBlock = 16;
     if (!std::all_of(gamma, gamma + D, finite_half)) return RK_NPU_ERR_PARAM;
     const size_t count = size_t(M)*D;
-    // Smaller calls do not amortize the packing and DMA submission.
-    constexpr size_t DeviceAddThreshold = 32 * 1024;
-    if (count >= DeviceAddThreshold) {
-        const int added = rknpu2_matmul_open::rk3562::add_fp16(domain, count, x, residual, sum);
-        if (added != RK_NPU_OK) return added;
-        if (!std::all_of(sum, sum + count, finite_half)) return RK_NPU_ERR_PARAM;
-    } else {
-        for (size_t i = 0; i < count; ++i) {
-            sum[i] = float_to_half(half_to_float(x[i]) + half_to_float(residual[i]));
-            if (!finite_half(sum[i])) return RK_NPU_ERR_PARAM;
-        }
+    // The standalone DPU Add cube currently emits only one eight-channel
+    // surface, so keep the residual add on the CPU until that geometry is
+    // understood; the gram still runs on the NPU.
+    for (size_t i = 0; i < count; ++i) {
+        sum[i] = float_to_half(half_to_float(x[i]) + half_to_float(residual[i]));
+        if (!finite_half(sum[i])) return RK_NPU_ERR_PARAM;
     }
 
     float products[RowBlock*RowBlock];
