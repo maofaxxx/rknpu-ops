@@ -25,7 +25,8 @@ int rk_npu_rk3562_scale_f16(rk_npu_iommu_domain* domain, int count,
 /* Standalone ADD/MUL on caller-owned domain-0 FP16 device buffers. Count
  * must be a positive multiple of 512. DMA addresses must be 16-byte aligned
  * and output must not overlap either input. The caller owns cache sync and
- * can consume the result on the NPU directly. Results use DPU FP16 semantics. */
+ * can consume the result on the NPU directly. Up to 64 blocks are submitted
+ * per command chain. Results use DPU FP16 semantics. */
 int rk_npu_rk3562_elementwise_f16_device(
     rk_npu_iommu_domain* domain, int count, rk_npu_fuse_op op,
     const rk_npu_mem* a, const rk_npu_mem* b, const rk_npu_mem* c);

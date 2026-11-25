@@ -24,9 +24,8 @@ bool close(double got, double want, double tolerance) {
     return std::abs(got - want) <= tolerance * (1.0 + std::abs(want));
 }
 
-bool device_elementwise(rk_npu_ctx* ctx, rk_npu_iommu_domain* domain) {
-    constexpr int Count = 1024;
-    constexpr size_t Bytes = Count * sizeof(uint16_t);
+bool device_elementwise(rk_npu_ctx* ctx, rk_npu_iommu_domain* domain, int Count) {
+    const size_t Bytes = size_t(Count) * sizeof(uint16_t);
     rk_npu_mem a{}, b{}, sum{}, result{};
     const auto verify = [&]() {
         for (auto* mem : {&a, &b, &sum, &result})
@@ -158,7 +157,9 @@ int main() {
     auto* domain = ctx ? rk_npu_iommu_domain_create(ctx, 0) : nullptr;
     if (!domain) return 2;
 
-    check(device_elementwise(ctx, domain), "device FP16 ADD -> MUL");
+    check(device_elementwise(ctx, domain, 512), "device FP16 ADD -> MUL, one block");
+    check(device_elementwise(ctx, domain, 32768), "device FP16 ADD -> MUL, 64-block chain");
+    check(device_elementwise(ctx, domain, 33280), "device FP16 ADD -> MUL, chain boundary");
     check(gemm_to_device_mul(ctx, domain, 17, 256), "wide GEMM FP16 -> DPU MUL, padded rows");
     check(gemm_to_device_mul(ctx, domain, 1024, 256), "wide GEMM FP16 -> DPU MUL, multiple row tiles");
     check(gemm_to_device_mul(ctx, domain, 128, 768), "wide GEMM FP16 -> DPU MUL, N=768");

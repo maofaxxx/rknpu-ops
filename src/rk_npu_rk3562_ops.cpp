@@ -28,6 +28,10 @@ float silu(float x) {
 
 constexpr size_t ElementwiseTile = 16 * 32;
 constexpr size_t ElementwiseBytes = ElementwiseTile * sizeof(uint16_t);
+constexpr size_t ElementwiseBodyWords = 82;
+constexpr size_t ElementwiseCommandWords = ElementwiseBodyWords + 4;
+constexpr size_t ElementwiseCommandBytes = ElementwiseCommandWords * sizeof(uint64_t);
+constexpr size_t ElementwiseChainTiles = 64;
 
 struct ElementwiseBuffers {
     rk_npu_ctx* ctx;
@@ -39,121 +43,130 @@ struct ElementwiseBuffers {
     }
 };
 
-int alloc_elementwise(rk_npu_iommu_domain* domain, ElementwiseBuffers& buffers, bool host) {
+int alloc_elementwise(rk_npu_iommu_domain* domain, ElementwiseBuffers& buffers, bool host, size_t tiles = 1) {
     if (host) {
         for (auto* mem : {&buffers.lhs, &buffers.rhs, &buffers.output}) {
             const int rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, mem);
             if (rc) return rc;
         }
     }
-    const int rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, &buffers.commands);
+    const int rc = rk_npu_mem_alloc(domain, tiles * ElementwiseCommandBytes, RK_NPU_MEM_DATA_DEFAULT, &buffers.commands);
     if (rc) return rc;
-    return rk_npu_mem_alloc(domain, sizeof(rknpu_task), RK_NPU_MEM_KERNEL_MAPPING, &buffers.task);
+    return rk_npu_mem_alloc(domain, tiles * sizeof(rknpu_task), RK_NPU_MEM_KERNEL_MAPPING, &buffers.task);
 }
 
 int prepare_elementwise(ElementwiseBuffers& buffers, bool multiply,
-                        uint64_t lhs, uint64_t rhs, uint64_t output) {
+                        uint64_t lhs, uint64_t rhs, uint64_t output, size_t tiles = 1) {
     // Standalone 1x16x32 FP16 surface, with both operands supplied by RDMA.
-    const uint64_t commands[] = {
-        E(0x1001, 0x4004, 0x0000000e),
-        E(0x2001, 0x5004, 0x0000000e),
-        E(0x1001, 0x400c, 0x000001e5),
-        E(0x1001, 0x4010, 0x40000002),
-        E(0x1001, 0x4014, 0x00000000),
-        E(0x1001, 0x4018, uint32_t(output)),
-        E(0x1001, 0x401c, 0x00000010),
-        E(0x1001, 0x4020, 0x00000000),
-        E(0x1001, 0x4024, 0x0000000f),
-        E(0x1001, 0x4028, 0x00000000),
-        E(0x1001, 0x402c, 0x0000001f),
-        E(0x1001, 0x4030, 0x001f0001),
-        E(0x1001, 0x4034, 0x000f0000),
-        E(0x1001, 0x4038, 0x00000053),
-        E(0x1001, 0x403c, 0x00000000),
-        E(0x1001, 0x4040, 0x00000000),
-        E(0x1001, 0x4044, 0x00000000),
-        E(0x1001, 0x4048, 0x80000000),
-        E(0x1001, 0x404c, 0x7fffffff),
-        E(0x1001, 0x4050, 0x00000002),
-        E(0x1001, 0x4054, 0x00000000),
-        E(0x1001, 0x4058, 0x80000000),
-        E(0x1001, 0x405c, 0x7fffffff),
-        E(0x1001, 0x4060, 0x00000013),
-        E(0x1001, 0x4064, 0x00000000),
-        E(0x1001, 0x4068, 0x00000000),
-        E(0x1001, 0x406c, 0x80000000),
-        E(0x1001, 0x4070, 0x7fffffff),
-        E(0x1001, 0x4074, 0x80000000),
-        E(0x1001, 0x4078, 0x7fffffff),
-        E(0x1001, 0x407c, multiply ? 0x01004194 : 0x0002c0c0),
-        E(0x1001, 0x4080, 0x00000000),
-        E(0x1001, 0x4084, 0x00000001),
-        E(0x1001, 0x4088, 0x80000000),
-        E(0x1001, 0x408c, 0x7fffffff),
-        E(0x1001, 0x4090, 0x00000000),
-        E(0x1001, 0x4094, 0x00000000),
-        E(0x1001, 0x4098, 0x00000000),
-        E(0x1001, 0x409c, 0x00000000),
-        E(0x1001, 0x40a0, 0x00000000),
-        E(0x1001, 0x40a4, 0x80000000),
-        E(0x1001, 0x40a8, 0x7fffffff),
-        E(0x1001, 0x40ac, 0x00000000),
-        E(0x1001, 0x40b0, 0x00010001),
-        E(0x1001, 0x40b4, 0x00000000),
-        E(0x1001, 0x40b8, 0x00000010),
-        E(0x1001, 0x40bc, 0x00000000),
-        E(0x1001, 0x40c0, 0x00000002),
-        E(0x1001, 0x40c8, 0x00000000),
-        E(0x1001, 0x40cc, 0x00000000),
-        E(0x1001, 0x4100, 0x00000000),
-        E(0x1001, 0x4104, 0x00000000),
-        E(0x1001, 0x4108, 0x00000000),
-        E(0x1001, 0x410c, 0x00000000),
-        E(0x1001, 0x4110, 0x00000000),
-        E(0x1001, 0x4114, 0x00000000),
-        E(0x1001, 0x4118, 0x00000000),
-        E(0x1001, 0x411c, 0x00000000),
-        E(0x1001, 0x4120, 0x00000000),
-        E(0x1001, 0x4124, 0x00000000),
-        E(0x1001, 0x4128, 0x00000000),
-        E(0x1001, 0x412c, 0x00000000),
-        E(0x2001, 0x500c, 0x00000000),
-        E(0x2001, 0x5010, 0x0000000f),
-        E(0x2001, 0x5014, 0x0000001f),
-        E(0x2001, 0x5018, uint32_t(lhs)),
-        E(0x2001, 0x501c, 0x00000000),
-        E(0x2001, 0x5020, 0x00000000),
-        E(0x2001, 0x5028, 0x00000000),
-        E(0x2001, 0x502c, 0x00000000),
-        E(0x2001, 0x5034, 0x40000008),
-        E(0x2001, 0x5038, uint32_t(rhs)),
-        E(0x2001, 0x5040, 0x00000010),
-        E(0x2001, 0x5044, 0x00017849),
-        E(0x2001, 0x5048, 0x00000000),
-        E(0x2001, 0x504c, 0x00000000),
-        E(0x2001, 0x5064, 0x00000000),
-        E(0x2001, 0x506c, 0x00000000),
-        E(0x2001, 0x5078, 0x00000000),
-        E(0x2001, 0x507c, 0x00000000),
-        E(0x0401, 0x8028, 0x0000000c),
-        E(0x0401, 0x802c, 0xffffffff),
-        E(0x0101, 0x0010, 0),
-        E(0x0101, 0x0014, 0x0000002a),
-        E(0x0041, 0x0000, 0x00000000),
-        E(0x0081, 0x0008, 0x00000018),
-    };
-    constexpr size_t TailWords = 4;
-    static_assert(sizeof(commands) <= ElementwiseBytes);
-    std::memcpy(buffers.commands.vaddr, commands, sizeof(commands));
-    auto& task = *static_cast<rknpu_task*>(buffers.task.vaddr);
-    task = {};
-    task.op_idx = 2;
-    task.enable_mask = 0x18;
-    task.int_mask = 0x300;
-    task.int_clear = 0x1ffff;
-    task.regcmd_addr = buffers.commands.dma_addr;
-    task.regcfg_amount = sizeof(commands) / sizeof(commands[0]) - TailWords;
-    return rk_npu_mem_sync(buffers.ctx, &buffers.commands, RK_NPU_SYNC_TO_DEVICE);
+    auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+    auto* tasks = static_cast<rknpu_task*>(buffers.task.vaddr);
+    for (size_t tile = 0; tile < tiles; ++tile) {
+        const size_t offset = tile * ElementwiseBytes;
+        const uint64_t next = tile + 1 < tiles
+            ? buffers.commands.dma_addr + (tile + 1) * ElementwiseCommandBytes
+            : 0;
+        const uint64_t commands[] = {
+            E(0x1001, 0x4004, 0x0000000e),
+            E(0x2001, 0x5004, 0x0000000e),
+            E(0x1001, 0x400c, 0x000001e5),
+            E(0x1001, 0x4010, 0x40000002),
+            E(0x1001, 0x4014, 0x00000000),
+            E(0x1001, 0x4018, uint32_t(output + offset)),
+            E(0x1001, 0x401c, 0x00000010),
+            E(0x1001, 0x4020, 0x00000000),
+            E(0x1001, 0x4024, 0x0000000f),
+            E(0x1001, 0x4028, 0x00000000),
+            E(0x1001, 0x402c, 0x0000001f),
+            E(0x1001, 0x4030, 0x001f0001),
+            E(0x1001, 0x4034, 0x000f0000),
+            E(0x1001, 0x4038, 0x00000053),
+            E(0x1001, 0x403c, 0x00000000),
+            E(0x1001, 0x4040, 0x00000000),
+            E(0x1001, 0x4044, 0x00000000),
+            E(0x1001, 0x4048, 0x80000000),
+            E(0x1001, 0x404c, 0x7fffffff),
+            E(0x1001, 0x4050, 0x00000002),
+            E(0x1001, 0x4054, 0x00000000),
+            E(0x1001, 0x4058, 0x80000000),
+            E(0x1001, 0x405c, 0x7fffffff),
+            E(0x1001, 0x4060, 0x00000013),
+            E(0x1001, 0x4064, 0x00000000),
+            E(0x1001, 0x4068, 0x00000000),
+            E(0x1001, 0x406c, 0x80000000),
+            E(0x1001, 0x4070, 0x7fffffff),
+            E(0x1001, 0x4074, 0x80000000),
+            E(0x1001, 0x4078, 0x7fffffff),
+            E(0x1001, 0x407c, multiply ? 0x01004194 : 0x0002c0c0),
+            E(0x1001, 0x4080, 0x00000000),
+            E(0x1001, 0x4084, 0x00000001),
+            E(0x1001, 0x4088, 0x80000000),
+            E(0x1001, 0x408c, 0x7fffffff),
+            E(0x1001, 0x4090, 0x00000000),
+            E(0x1001, 0x4094, 0x00000000),
+            E(0x1001, 0x4098, 0x00000000),
+            E(0x1001, 0x409c, 0x00000000),
+            E(0x1001, 0x40a0, 0x00000000),
+            E(0x1001, 0x40a4, 0x80000000),
+            E(0x1001, 0x40a8, 0x7fffffff),
+            E(0x1001, 0x40ac, 0x00000000),
+            E(0x1001, 0x40b0, 0x00010001),
+            E(0x1001, 0x40b4, 0x00000000),
+            E(0x1001, 0x40b8, 0x00000010),
+            E(0x1001, 0x40bc, 0x00000000),
+            E(0x1001, 0x40c0, 0x00000002),
+            E(0x1001, 0x40c8, 0x00000000),
+            E(0x1001, 0x40cc, 0x00000000),
+            E(0x1001, 0x4100, 0x00000000),
+            E(0x1001, 0x4104, 0x00000000),
+            E(0x1001, 0x4108, 0x00000000),
+            E(0x1001, 0x410c, 0x00000000),
+            E(0x1001, 0x4110, 0x00000000),
+            E(0x1001, 0x4114, 0x00000000),
+            E(0x1001, 0x4118, 0x00000000),
+            E(0x1001, 0x411c, 0x00000000),
+            E(0x1001, 0x4120, 0x00000000),
+            E(0x1001, 0x4124, 0x00000000),
+            E(0x1001, 0x4128, 0x00000000),
+            E(0x1001, 0x412c, 0x00000000),
+            E(0x2001, 0x500c, 0x00000000),
+            E(0x2001, 0x5010, 0x0000000f),
+            E(0x2001, 0x5014, 0x0000001f),
+            E(0x2001, 0x5018, uint32_t(lhs + offset)),
+            E(0x2001, 0x501c, 0x00000000),
+            E(0x2001, 0x5020, 0x00000000),
+            E(0x2001, 0x5028, 0x00000000),
+            E(0x2001, 0x502c, 0x00000000),
+            E(0x2001, 0x5034, 0x40000008),
+            E(0x2001, 0x5038, uint32_t(rhs + offset)),
+            E(0x2001, 0x5040, 0x00000010),
+            E(0x2001, 0x5044, 0x00017849),
+            E(0x2001, 0x5048, 0x00000000),
+            E(0x2001, 0x504c, 0x00000000),
+            E(0x2001, 0x5064, 0x00000000),
+            E(0x2001, 0x506c, 0x00000000),
+            E(0x2001, 0x5078, 0x00000000),
+            E(0x2001, 0x507c, 0x00000000),
+            E(0x0401, 0x8028, 0x0000000c),
+            E(0x0401, 0x802c, 0xffffffff),
+            next ? E(T_PC_REG, R_PC_BASE_ADDRESS, uint32_t(next)) : E(T_NOP, 0, 0),
+            E(T_PC_REG, R_PC_REGISTER_AMOUNTS, next ? (ElementwiseBodyWords + 1) / 2 + 1 : 0),
+            E(0x0041, 0x0000, 0x00000000),
+            E(0x0081, 0x0008, 0x00000018),
+        };
+        static_assert(sizeof(commands) == ElementwiseCommandBytes);
+        std::memcpy(words + tile * ElementwiseCommandWords, commands, sizeof(commands));
+        auto& task = tasks[tile];
+        task = {};
+        task.op_idx = 2;
+        task.enable_mask = 0x18;
+        task.int_mask = 0x300;
+        task.int_clear = 0x1ffff;
+        task.regcmd_addr = buffers.commands.dma_addr + tile * ElementwiseCommandBytes;
+        task.regcfg_amount = ElementwiseBodyWords;
+    }
+    rk_npu_mem active{};
+    const int rc = rk_npu_mem_view(&buffers.commands, 0, tiles * ElementwiseCommandBytes, &active);
+    return rc ? rc : rk_npu_mem_sync(buffers.ctx, &active, RK_NPU_SYNC_TO_DEVICE);
 }
 
 uint16_t elementwise_cpu(uint16_t a, uint16_t b, bool multiply) {
@@ -227,12 +240,15 @@ extern "C" int rk_npu_rk3562_elementwise_f16_device(
     }
 
     ElementwiseBuffers buffers{domain->ctx};
-    int rc = alloc_elementwise(domain, buffers, false);
-    for (uint64_t offset = 0; !rc && offset < bytes; offset += ElementwiseBytes) {
+    const size_t chain_tiles = std::min<uint64_t>(bytes / ElementwiseBytes, ElementwiseChainTiles);
+    const uint64_t chain_bytes = chain_tiles * ElementwiseBytes;
+    int rc = alloc_elementwise(domain, buffers, false, chain_tiles);
+    for (uint64_t offset = 0; !rc && offset < bytes; offset += chain_bytes) {
+        const size_t tiles = std::min(chain_bytes, bytes - offset) / ElementwiseBytes;
         rc = prepare_elementwise(buffers, op == RK_NPU_FUSE_MUL,
-                                 a->dma_addr + offset, b->dma_addr + offset, c->dma_addr + offset);
+                                 a->dma_addr + offset, b->dma_addr + offset, c->dma_addr + offset, tiles);
         if (!rc) rc = rknpu2_matmul_open::detail::do_submit(
-            buffers.ctx->fd, buffers.task.obj_addr, 1, domain->id, 6000, true);
+            buffers.ctx->fd, buffers.task.obj_addr, int(tiles), domain->id, 6000, true);
     }
     return rc;
 }
