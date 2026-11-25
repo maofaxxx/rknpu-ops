@@ -1,4 +1,5 @@
 #include "rk_npu_rk3562.h"
+#include "rk_npu_rk3562_ops.h"
 
 /* Compile-only coverage for the RK3562 public API, including the attention
  * mask, resident quantized weight and packed MoE entries. */
@@ -25,5 +26,15 @@ int main(void) {
     (void)rk_npu_rk3562_moe_workspace_free;
     (void)rk_npu_rk3562_moe_f32_packed;
     (void)rk_npu_rk3562_moe_i8_packed;
+    (void)rk_npu_rk3562_add_f16;
+    (void)rk_npu_rk3562_silu_f16;
+    (void)rk_npu_rk3562_swiglu_f16;
+    (void)rk_npu_rk3562_softmax_f32;
+    (void)rk_npu_rk3562_rope_f16;
+    (void)rk_npu_rk3562_reduce_sum_f16;
+    (void)rk_npu_rk3562_transpose_f16;
+    (void)rk_npu_rk3562_gather_rows_f16;
+    (void)rk_npu_rk3562_quant_i8_f16;
+    (void)rk_npu_rk3562_dequant_i8_f32;
     return 0;
 }

@@ -125,8 +125,10 @@ set(RK_NPU_PUBLIC_HEADERS
 if(RK_NPU_SOC STREQUAL "rk3562")
   list(APPEND RK_NPU_SRCS src/rk_npu_rk3562.cpp src/rk_npu_rk3562_attention.cpp
        src/rk_npu_rk3562_linear.cpp
+       src/rk_npu_rk3562_ops.cpp
        src/rk_npu_rk3562_gdn.cpp)
-  list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h)
+  list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h
+       include/rk_npu_rk3562_ops.h)
 endif()
 
 # ---- the C-ABI shared library (callable like librknnrt.so) ----
@@ -168,6 +170,8 @@ if(RK_NPU_SOC STREQUAL "rk3562")
   target_link_libraries(test_rk3562_i8 PRIVATE rk_npu_matmul)
   add_executable(test_rk3562_matmul tests/test_rk3562_matmul.cpp)
   target_link_libraries(test_rk3562_matmul PRIVATE rk_npu_matmul)
+  add_executable(test_rk3562_ops tests/test_rk3562_ops.cpp)
+  target_link_libraries(test_rk3562_ops PRIVATE rk_npu_matmul)
   add_executable(test_rk3562_stateful tests/test_rk3562_stateful.cpp)
   target_link_libraries(test_rk3562_stateful PRIVATE rk_npu_matmul)
   add_library(test_rk3562_header_c OBJECT tests/test_rk3562_header.c)
