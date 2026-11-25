@@ -126,7 +126,14 @@ size_t resolve_k_tile(size_t K, int k_tile, int split_k, TilePrecision precision
         return size_t(k_tile);
     }
     size_t tile = reduction_tile(K, precision);
-    if (tile > cap) tile = cap / align * align;
+    if (tile > cap) {
+        tile = cap / align * align;
+        if (tile >= align) {
+            size_t power = align;
+            while (power * 2 <= tile) power *= 2;
+            tile = power;
+        }
+    }
     return tile < 1 ? 1 : tile;
 }
 

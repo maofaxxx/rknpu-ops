@@ -45,6 +45,23 @@ bool gemm_plan_edges(rk_npu_iommu_domain* domain, const char* device) {
         !std::all_of(out.begin(), out.end(), [expected](float x) { return x == expected; }))
         return false;
 
+    {
+        // 128-row plans hit a 384-element K cap; the automatic cap must round
+        // down to a power of two (256) or the command chain fails to submit.
+        rk_npu_rk3562_gemm_config narrow{};
+        narrow.M = 128; narrow.N = 128; narrow.K = 512;
+        narrow.core_mask = 1; narrow.dynamic_b = 0;
+        narrow.tile_m = 128; narrow.tile_n = 128;
+        auto narrow_plan = make_plan(domain, narrow);
+        std::vector<uint16_t> na(128 * 512, float_to_half(0.5f));
+        std::vector<uint16_t> nb(512 * 128, float_to_half(0.25f));
+        std::vector<float> nc(128 * 128);
+        if (!narrow_plan || rk_npu_rk3562_gemm_plan_pack_b(narrow_plan.get(), nb.data()) ||
+            rk_npu_rk3562_gemm_plan_run(narrow_plan.get(), 128, na.data(), nc.data()) ||
+            !std::all_of(nc.begin(), nc.end(), [](float x) { return x == 64.0f; }))
+            return false;
+    }
+
     const rk_npu_rk3562_packed_b_config packed_cfg{N, K, cfg.tile_m, cfg.tile_n, cfg.k_tile, 0};
     auto make_weights = [&packed_cfg](rk_npu_iommu_domain* owner) {
         return std::unique_ptr<rk_npu_rk3562_packed_b, decltype(&rk_npu_rk3562_packed_b_free)>(
