@@ -39,12 +39,20 @@ struct ElementwiseBuffers {
     }
 };
 
-int prepare_elementwise(rk_npu_iommu_domain* domain, ElementwiseBuffers& buffers, bool multiply) {
-    for (auto* mem : {&buffers.lhs, &buffers.rhs, &buffers.output, &buffers.commands, &buffers.task}) {
-        const auto flags = mem == &buffers.task ? RK_NPU_MEM_KERNEL_MAPPING : RK_NPU_MEM_DATA_DEFAULT;
-        const int rc = rk_npu_mem_alloc(domain, ElementwiseBytes, flags, mem);
-        if (rc != RK_NPU_OK) return rc;
+int alloc_elementwise(rk_npu_iommu_domain* domain, ElementwiseBuffers& buffers, bool host) {
+    if (host) {
+        for (auto* mem : {&buffers.lhs, &buffers.rhs, &buffers.output}) {
+            const int rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, mem);
+            if (rc) return rc;
+        }
     }
+    const int rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, &buffers.commands);
+    if (rc) return rc;
+    return rk_npu_mem_alloc(domain, sizeof(rknpu_task), RK_NPU_MEM_KERNEL_MAPPING, &buffers.task);
+}
+
+int prepare_elementwise(ElementwiseBuffers& buffers, bool multiply,
+                        uint64_t lhs, uint64_t rhs, uint64_t output) {
     // Standalone 1x16x32 FP16 surface, with both operands supplied by RDMA.
     const uint64_t commands[] = {
         E(0x1001, 0x4004, 0x0000000e),
@@ -52,7 +60,7 @@ int prepare_elementwise(rk_npu_iommu_domain* domain, ElementwiseBuffers& buffers
         E(0x1001, 0x400c, 0x000001e5),
         E(0x1001, 0x4010, 0x40000002),
         E(0x1001, 0x4014, 0x00000000),
-        E(0x1001, 0x4018, uint32_t(buffers.output.dma_addr)),
+        E(0x1001, 0x4018, uint32_t(output)),
         E(0x1001, 0x401c, 0x00000010),
         E(0x1001, 0x4020, 0x00000000),
         E(0x1001, 0x4024, 0x0000000f),
@@ -112,13 +120,13 @@ int prepare_elementwise(rk_npu_iommu_domain* domain, ElementwiseBuffers& buffers
         E(0x2001, 0x500c, 0x00000000),
         E(0x2001, 0x5010, 0x0000000f),
         E(0x2001, 0x5014, 0x0000001f),
-        E(0x2001, 0x5018, uint32_t(buffers.lhs.dma_addr)),
+        E(0x2001, 0x5018, uint32_t(lhs)),
         E(0x2001, 0x501c, 0x00000000),
         E(0x2001, 0x5020, 0x00000000),
         E(0x2001, 0x5028, 0x00000000),
         E(0x2001, 0x502c, 0x00000000),
         E(0x2001, 0x5034, 0x40000008),
-        E(0x2001, 0x5038, uint32_t(buffers.rhs.dma_addr)),
+        E(0x2001, 0x5038, uint32_t(rhs)),
         E(0x2001, 0x5040, 0x00000010),
         E(0x2001, 0x5044, 0x00017849),
         E(0x2001, 0x5048, 0x00000000),
@@ -159,7 +167,9 @@ int elementwise(rk_npu_iommu_domain* domain, int count, const uint16_t* a,
     size_t pos = 0;
     if (domain && domain->id == 0 && size_t(count) >= ElementwiseTile) {
         ElementwiseBuffers buffers{domain->ctx};
-        int rc = prepare_elementwise(domain, buffers, multiply);
+        int rc = alloc_elementwise(domain, buffers, true);
+        if (!rc) rc = prepare_elementwise(buffers, multiply, buffers.lhs.dma_addr,
+                                          buffers.rhs.dma_addr, buffers.output.dma_addr);
         for (; rc == RK_NPU_OK && size_t(count) - pos >= ElementwiseTile; pos += ElementwiseTile) {
             std::memcpy(buffers.lhs.vaddr, a + pos, ElementwiseBytes);
             std::memcpy(buffers.rhs.vaddr, b + pos, ElementwiseBytes);
@@ -194,6 +204,37 @@ extern "C" int rk_npu_rk3562_mul_f16(
     rk_npu_iommu_domain* domain, int count, const uint16_t* a, const uint16_t* b,
     uint16_t* c) {
     return elementwise(domain, count, a, b, c, true);
+}
+
+extern "C" int rk_npu_rk3562_elementwise_f16_device(
+    rk_npu_iommu_domain* domain, int count, rk_npu_fuse_op op,
+    const rk_npu_mem* a, const rk_npu_mem* b, const rk_npu_mem* c) {
+    if (!domain || !domain->ctx || !a || !b || !c || count <= 0 ||
+        size_t(count) % ElementwiseTile || (op != RK_NPU_FUSE_ADD && op != RK_NPU_FUSE_MUL))
+        return RK_NPU_ERR_PARAM;
+    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
+    const uint64_t bytes = uint64_t(count) * sizeof(uint16_t);
+    for (const auto* mem : {a, b, c}) {
+        if (!mem->handle || mem->ctx_id != domain->ctx->id || !mem->dma_addr ||
+            mem->dma_addr % 16 || mem->dma_addr > UINT32_MAX ||
+            bytes > (UINT64_C(1) << 32) - mem->dma_addr) return RK_NPU_ERR_PARAM;
+        if (mem->iommu_domain_id != domain->id) return RK_NPU_ERR_DOMAIN;
+        if (mem->size < bytes) return RK_NPU_ERR_NOMEM;
+    }
+    for (const auto* input : {a, b}) {
+        if (c->dma_addr < input->dma_addr + bytes && input->dma_addr < c->dma_addr + bytes)
+            return RK_NPU_ERR_PARAM;
+    }
+
+    ElementwiseBuffers buffers{domain->ctx};
+    int rc = alloc_elementwise(domain, buffers, false);
+    for (uint64_t offset = 0; !rc && offset < bytes; offset += ElementwiseBytes) {
+        rc = prepare_elementwise(buffers, op == RK_NPU_FUSE_MUL,
+                                 a->dma_addr + offset, b->dma_addr + offset, c->dma_addr + offset);
+        if (!rc) rc = rknpu2_matmul_open::detail::do_submit(
+            buffers.ctx->fd, buffers.task.obj_addr, 1, domain->id, 6000, true);
+    }
+    return rc;
 }
 
 extern "C" int rk_npu_rk3562_scale_f16(

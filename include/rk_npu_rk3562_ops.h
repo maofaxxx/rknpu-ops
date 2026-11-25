@@ -21,6 +21,14 @@ int rk_npu_rk3562_mul_f16(rk_npu_iommu_domain* domain, int count,
 int rk_npu_rk3562_scale_f16(rk_npu_iommu_domain* domain, int count,
                             const uint16_t* a, float scale, uint16_t* c);
 
+/* Standalone ADD/MUL on caller-owned domain-0 FP16 device buffers. Count
+ * must be a positive multiple of 512. DMA addresses must be 16-byte aligned
+ * and output must not overlap either input. The caller owns cache sync and
+ * can consume the result on the NPU directly. Results use DPU FP16 semantics. */
+int rk_npu_rk3562_elementwise_f16_device(
+    rk_npu_iommu_domain* domain, int count, rk_npu_fuse_op op,
+    const rk_npu_mem* a, const rk_npu_mem* b, const rk_npu_mem* c);
+
 /* SiLU: x / (1 + exp(-x)); SwiGLU: silu(gate) * up with [rows, 2*width]
  * gate columns followed by up columns. */
 int rk_npu_rk3562_silu_f16(rk_npu_iommu_domain* domain, int count,

@@ -262,6 +262,14 @@ rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create(
     rk_npu_iommu_domain* domain, int M, int N, int K);
 rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
     rk_npu_iommu_domain* domain, const rk_npu_rk3562_gemm_config* config);
+/* Opt-in full-N/full-K plan with native FP16 device output and packed B.
+ * N >= 256 and aligned to 8, K aligned to 32. Use the device-output run
+ * functions. For each tile_m-row chunk C uses [N/8, tile_m, 8] FP16 layout.
+ * Chunks are contiguous. For a run of M rows, only ceil(M/tile_m) chunks
+ * are written and padded rows in the last chunk are outside the result.
+ * Existing plan constructors use the FP32 output format. */
+rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device(
+    rk_npu_iommu_domain* domain, int M, int N, int K);
 int rk_npu_rk3562_gemm_plan_info(const rk_npu_rk3562_gemm_plan* plan,
                                  rk_npu_rk3562_gemm_info* info);
 int rk_npu_rk3562_gemm_plan_pack_b(rk_npu_rk3562_gemm_plan* plan,
@@ -317,8 +325,8 @@ int rk_npu_rk3562_gemm_run_packed(rk_npu_rk3562_gemm_plan* plan, int M,
                                   const rk_npu_rk3562_packed_b* packed_b,
                                   float* c);
 /* Device-output variant for a wide (full-N/full-K) plan.  It runs the same
- * GEMM but leaves FP32 C in the plan's internal buffer instead of copying it
- * to host memory.  The buffer is row-major with N columns and
+ * GEMM but leaves C in the plan's internal buffer instead of copying it
+ * to host memory.  For default plans, the buffer is FP32 row-major with N columns and
  * plan_output_rows() rows (M padded up to the plan's A chunk); consume it
  * before the next run.  It is left device-resident without a CPU cache
  * sync: call rk_npu_mem_sync(FROM_DEVICE) before reading it, or pass it

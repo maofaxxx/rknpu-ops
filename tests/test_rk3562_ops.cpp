@@ -24,12 +24,98 @@ bool close(double got, double want, double tolerance) {
     return std::abs(got - want) <= tolerance * (1.0 + std::abs(want));
 }
 
+bool device_elementwise(rk_npu_ctx* ctx, rk_npu_iommu_domain* domain) {
+    constexpr int Count = 1024;
+    constexpr size_t Bytes = Count * sizeof(uint16_t);
+    rk_npu_mem a{}, b{}, sum{}, result{};
+    const auto verify = [&]() {
+        for (auto* mem : {&a, &b, &sum, &result})
+            if (rk_npu_mem_alloc(domain, Bytes, RK_NPU_MEM_DATA_DEFAULT, mem)) return false;
+        auto* x = static_cast<uint16_t*>(a.vaddr);
+        auto* y = static_cast<uint16_t*>(b.vaddr);
+        for (int i = 0; i < Count; ++i) {
+            x[i] = float_to_half(float(i % 17 - 8) / 8);
+            y[i] = float_to_half(float(i % 13 + 1) / 8);
+        }
+        if (rk_npu_mem_sync(ctx, &a, RK_NPU_SYNC_TO_DEVICE) ||
+            rk_npu_mem_sync(ctx, &b, RK_NPU_SYNC_TO_DEVICE)) return false;
+        const auto run = rk_npu_rk3562_elementwise_f16_device;
+        if (run(domain, Count - 1, RK_NPU_FUSE_ADD, &a, &b, &sum) != RK_NPU_ERR_PARAM ||
+            run(domain, Count, RK_NPU_FUSE_ADD, &a, &b, &a) != RK_NPU_ERR_PARAM ||
+            run(domain, Count, RK_NPU_FUSE_ADD, &a, &b, &sum) ||
+            run(domain, Count, RK_NPU_FUSE_MUL, &sum, &b, &result) ||
+            rk_npu_mem_sync(ctx, &result, RK_NPU_SYNC_FROM_DEVICE)) return false;
+        const auto* out = static_cast<const uint16_t*>(result.vaddr);
+        for (int i = 0; i < Count; ++i) {
+            const float rhs = half_to_float(y[i]);
+            const auto expected = float_to_half((half_to_float(x[i]) + rhs) * rhs);
+            if (out[i] != expected) return false;
+        }
+        return true;
+    };
+    const bool ok = verify();
+    for (auto* mem : {&result, &sum, &b, &a})
+        if (mem->handle) rk_npu_mem_free(ctx, mem);
+    return ok;
+}
+
+bool gemm_to_device_mul(rk_npu_ctx* ctx, rk_npu_iommu_domain* domain, int m, int n) {
+    constexpr int K = 256;
+    auto* plan = rk_npu_rk3562_gemm_plan_create_f16_device(domain, m, n, K);
+    if (!plan) return false;
+    rk_npu_mem scale{}, result{};
+    const auto verify = [&]() {
+        rk_npu_rk3562_gemm_info info{};
+        if (rk_npu_rk3562_gemm_plan_info(plan, &info) || info.k_tiles != 1 ||
+            info.n_tiles != 1 || info.tile_m <= 0) return false;
+        std::vector<uint16_t> a(size_t(m) * K), b(size_t(K) * n);
+        for (size_t i = 0; i < a.size(); ++i) a[i] = float_to_half(float(int((i * 13 + i / 17) % 29) - 14) / 16);
+        for (size_t i = 0; i < b.size(); ++i) b[i] = float_to_half(float(int((i * 17 + i / 19) % 31) - 15) / 16);
+        if (rk_npu_rk3562_gemm_plan_pack_b(plan, b.data()) ||
+            rk_npu_rk3562_gemm_plan_run_device(plan, m, a.data())) return false;
+        const auto* output = rk_npu_rk3562_gemm_plan_output_mem(plan);
+        const int count = rk_npu_rk3562_gemm_plan_output_rows(plan) * n;
+        const size_t bytes = size_t(count) * sizeof(uint16_t);
+        if (!output || output->size < bytes ||
+            rk_npu_mem_alloc(domain, bytes, RK_NPU_MEM_DATA_DEFAULT, &scale) ||
+            rk_npu_mem_alloc(domain, bytes, RK_NPU_MEM_DATA_DEFAULT, &result)) return false;
+        std::fill_n(static_cast<uint16_t*>(scale.vaddr), count, float_to_half(2.f));
+        if (rk_npu_mem_sync(ctx, &scale, RK_NPU_SYNC_TO_DEVICE) ||
+            rk_npu_rk3562_elementwise_f16_device(domain, count, RK_NPU_FUSE_MUL, output, &scale, &result) ||
+            rk_npu_mem_sync(ctx, &result, RK_NPU_SYNC_FROM_DEVICE)) return false;
+        const auto* actual = static_cast<const uint16_t*>(result.vaddr);
+        for (int row = 0; row < m; ++row) {
+            for (int col = 0; col < n; ++col) {
+                float sum = 0;
+                for (int k = 0; k < K; ++k)
+                    sum += half_to_float(a[size_t(row) * K + k]) * half_to_float(b[size_t(k) * n + col]);
+                const auto expected = float_to_half(2.f * half_to_float(float_to_half(sum)));
+                const size_t index = (size_t(row / info.tile_m) * n + (col / 8) * 8) * info.tile_m +
+                                     size_t(row % info.tile_m) * 8 + col % 8;
+                if (actual[index] != expected &&
+                    ((actual[index] | expected) & 0x7fff)) return false;
+            }
+        }
+        return true;
+    };
+    const bool ok = verify();
+    for (auto* mem : {&result, &scale})
+        if (mem->handle) rk_npu_mem_free(ctx, mem);
+    rk_npu_rk3562_gemm_plan_free(plan);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
     auto* ctx = rk_npu_open(nullptr);
     auto* domain = ctx ? rk_npu_iommu_domain_create(ctx, 0) : nullptr;
     if (!domain) return 2;
+
+    check(device_elementwise(ctx, domain), "device FP16 ADD -> MUL");
+    check(gemm_to_device_mul(ctx, domain, 17, 256), "wide GEMM FP16 -> DPU MUL, padded rows");
+    check(gemm_to_device_mul(ctx, domain, 1024, 256), "wide GEMM FP16 -> DPU MUL, multiple row tiles");
+    check(gemm_to_device_mul(ctx, domain, 128, 768), "wide GEMM FP16 -> DPU MUL, N=768");
 
     constexpr int Rows = 6, Cols = 35;
     std::vector<uint16_t> a(size_t(Rows) * Cols), b(a.size()), c(a.size());
