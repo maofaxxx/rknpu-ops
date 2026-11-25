@@ -221,8 +221,8 @@ leaves FP32 C in the plan's NPU buffer instead of copying it to host memory.
 The buffer is row-major with N columns and `gemm_plan_output_rows()` rows
 (M padded to the A chunk); it is not CPU-synced, so sync it before reading or
 pass it directly to another NPU task. On the board this removes the 4-8 MiB
-C copy and the cache sync: 512x4096x1024 drops from about 24 ms to 15.6 ms
-against 13.4 ms for `rknn_matmul_run`, and 2688x768x256 from 10.1 ms to
+C copy and the cache sync: 512x4096x1024 drops from about 21 ms to 15.6 ms
+against 13.4 ms for `rknn_matmul_run`, and 2688x768x256 from 10.3 ms to
 7.7 ms against 5.2 ms.
 
 Attention and MLA offer stateless calls and FP16 KV caches in NPU-visible DDR

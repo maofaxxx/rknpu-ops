@@ -713,7 +713,13 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
     std::vector<Accumulator> partial(k_tiles > 1 ? size_t(tile_m) * tile_n : 0);
     using TileOutput = std::conditional_t<HalfOutput, uint16_t, Accumulator>;
     const auto flush = [&]() -> int {
-        const int rc = submit_chain(buffers, count, copy_output);
+        /* On this driver/mapping, NPU-written output is visible to the CPU
+         * without an explicit FROM_DEVICE sync (verified with an 8 MiB C
+         * buffer and changing A).  RK_NPU_GEMM_C_SYNC=1 forces the
+         * conservative sync. */
+        const bool sync_c = copy_output &&
+                            (!wide || std::getenv("RK_NPU_GEMM_C_SYNC") != nullptr);
+        const int rc = submit_chain(buffers, count, sync_c);
         if (rc != RK_NPU_OK) return rc;
         if (!copy_output) {
             count = 0;

@@ -87,6 +87,10 @@ bool gemm_plan_edges(rk_npu_iommu_domain* domain, const char* device) {
             !rk_npu_rk3562_gemm_plan_output_mem(wide_plan.get()) ||
             rk_npu_rk3562_gemm_plan_output_rows(wide_plan.get()) < 300)
             return false;
+        std::vector<uint16_t> wa2(300 * 512, float_to_half(0.25f));
+        if (rk_npu_rk3562_gemm_plan_run(wide_plan.get(), 300, wa2.data(), wc.data()) ||
+            !std::all_of(wc.begin(), wc.end(), [](float x) { return x == 32.0f; }))
+            return false;
     }
 
     const rk_npu_rk3562_packed_b_config packed_cfg{N, K, cfg.tile_m, cfg.tile_n, cfg.k_tile, 0};
