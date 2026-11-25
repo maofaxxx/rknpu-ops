@@ -9,9 +9,10 @@ extern "C" {
 
 /* Small non-GEMM operator set for the RK3562 pipeline.  Every entry follows
  * the CPU prepare -> NPU (where the 3562 datapath is validated) -> CPU
- * finalize order. The NPU handles complete FP16 ADD/MUL tiles and row sum.
- * ADD/MUL tails and other operators use the CPU.  All operate on compact row-major buffers and
- * validate ranges; buffers must not overlap unless stated. */
+ * finalize order. The NPU handles row sum and full FP16 ADD/MUL tiles in
+ * host calls with more than 512 elements.
+ * Host ADD/MUL calls up to 512 elements and partial tails use the CPU.
+ * Host buffers are compact and must not overlap unless stated. */
 
 /* Elementwise FP16 add/multiply/scale. */
 int rk_npu_rk3562_add_f16(rk_npu_iommu_domain* domain, int count,

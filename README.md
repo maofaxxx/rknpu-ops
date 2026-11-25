@@ -260,9 +260,9 @@ does not carry RK3588 performance guarantees.
 ### Standalone FP16 ADD and MUL
 
 The compact-buffer APIs in [rk_npu_rk3562_ops.h](include/rk_npu_rk3562_ops.h)
-submit one DPU/RDMA task per complete 512-element block. The task treats the
-block as a 16-by-32 FP16 surface and reads both operands from device memory.
-Short tails, exceptional FP16 values, and unavailable device execution use
+use the CPU for up to 512 elements. Larger calls submit one DPU/RDMA task per
+complete 512-element block, using a 16-by-32 FP16 surface with device operands.
+Partial tails, exceptional FP16 values, and unavailable device execution use
 the CPU path.
 
 The register sequence was verified by capturing standalone ADD and MUL graphs

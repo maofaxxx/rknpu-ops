@@ -165,7 +165,7 @@ int elementwise(rk_npu_iommu_domain* domain, int count, const uint16_t* a,
                 const uint16_t* b, uint16_t* c, bool multiply) {
     if (!valid_shape(1, count, sizeof(*a)) || !a || !b || !c) return RK_NPU_ERR_PARAM;
     size_t pos = 0;
-    if (domain && domain->id == 0 && size_t(count) >= ElementwiseTile) {
+    if (domain && domain->id == 0 && size_t(count) > ElementwiseTile) {
         ElementwiseBuffers buffers{domain->ctx};
         int rc = alloc_elementwise(domain, buffers, true);
         if (!rc) rc = prepare_elementwise(buffers, multiply, buffers.lhs.dma_addr,
