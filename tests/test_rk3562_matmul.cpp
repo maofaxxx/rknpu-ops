@@ -127,7 +127,10 @@ bool fp16_cases(rk_npu_iommu_domain* domain, int M, int K, int N, int batches) {
             float value = c[i];
             if (op == RK_NPU_FUSE_MUL) value *= half_to_float(operand[i]);
             if (op == RK_NPU_FUSE_ADD) value += half_to_float(operand[i]);
-            if (half[i] != float_to_half(value)) return false;
+            const uint16_t want = float_to_half(value);
+            // The DPU multiply may normalize -0 to +0; both compare equal.
+            if (half[i] != want && !(value == 0.0f && half_to_float(half[i]) == 0.0f))
+                return false;
         }
     }
     if (rk_npu_rk3562_f16_gelu(domain, M, N, K, a.data(), b.data(), bias.data(), half.data()))

@@ -4,6 +4,7 @@
 #include "rk_npu_common.h"
 
 struct rk_npu_rk3562_quant_b;
+struct rk_npu_rk3562_packed_b;
 
 namespace rknpu2_matmul_open::rk3562 {
 
@@ -20,6 +21,12 @@ int i4_codes_packed(rk_npu_iommu_domain* domain, int M, int N, int K,
                     const int8_t* codes, const float* row_scales,
                     const float* col_scales, const rk_npu_rk3562_quant_b* packed,
                     float* c);
+
+/* FP16 A times resident CNA-packed B, FP32 or FP16 output. */
+int f16f16f32_packed_b(rk_npu_iommu_domain* domain, int M, int N, int K,
+                       const uint16_t* a, const rk_npu_rk3562_packed_b* packed, float* c);
+int f16f16f16_packed_b(rk_npu_iommu_domain* domain, int M, int N, int K,
+                       const uint16_t* a, const rk_npu_rk3562_packed_b* packed, uint16_t* c);
 
 // Scratch for a series of TF32 GEMMs in a single serialized GDN call.
 class Tf32GemmWorkspace {

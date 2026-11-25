@@ -52,19 +52,19 @@ int rk_npu_rk3562_bf16bf16bf16(rk_npu_iommu_domain* domain, int M, int N, int K,
  */
 int rk_npu_rk3562_tf32tf32f32(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                              const float* A, const float* B, float* C);
-/* For K <= k_tile_cap(FP16) (256 on the 256x128 path) and N <= 8, the NPU
- * applies optional multiply/add and writes FP16 directly.  Wider N or larger
- * K accumulate FP32 partials in K order on the CPU and round once.  For a
- * fused operation, operand has the same shape and layout as C.
+/* For K <= k_tile_cap(FP16) (256 on the 256x128 path), the NPU applies
+ * optional multiply/add.  With N <= 8 the result is written as FP16 directly;
+ * with wider N the DPU writes the FP32 accumulator and the CPU rounds once.
+ * Larger K accumulates FP32 partials in K order on the CPU and applies the
+ * fused operation once after the last tile.
  */
 int rk_npu_rk3562_f16f16f16(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                            const uint16_t* A, const uint16_t* B, rk_npu_fuse_op op,
                            const uint16_t* operand, uint16_t* C);
 
-/* FP16 GEMM with FP32 channel bias and approximate tanh GELU. For
- * K <= k_tile_cap(FP16) (256 on the 256x128 path) and finite values within
- * the LUT carrier range, bias and GELU run in the DPU. Other calls use an
- * FP32 CPU epilogue with one final rounding. Returns compact FP16. */
+/* FP16 GEMM with FP32 channel bias and tanh GELU.  The bias+GELU epilogue runs
+ * on the CPU in FP32 with one final rounding; the DPU LUT path stays disabled
+ * until its near-zero negative accuracy is fixed.  Returns compact FP16. */
 int rk_npu_rk3562_f16_gelu(rk_npu_iommu_domain* domain, int M, int N, int K,
                          const uint16_t* A, const uint16_t* B, const float* bias, uint16_t* C);
 
@@ -368,6 +368,24 @@ int rk_npu_rk3562_mla_absorbed_f16(rk_npu_iommu_domain* domain, int queries, int
                                   const uint16_t* rope_key, const uint16_t* kv_b,
                                   const float* gate, int causal_offset,
                                   const uint8_t* mask, float* output);
+
+/* Resident MLA projection weights (kv_b[16,256,512]).  The handle packs the
+ * expanded K/V, absorbed Q and absorbed V layouts once, so per-head calls do
+ * not rebuild or re-upload them.  It retains its domain. */
+typedef struct rk_npu_rk3562_mla_weights rk_npu_rk3562_mla_weights;
+rk_npu_rk3562_mla_weights* rk_npu_rk3562_mla_weights_create(
+    rk_npu_iommu_domain* domain, const uint16_t* kv_b);
+void rk_npu_rk3562_mla_weights_free(rk_npu_rk3562_mla_weights* weights);
+int rk_npu_rk3562_mla_expanded_f16_packed(
+    rk_npu_iommu_domain* domain, int queries, int keys, const uint16_t* Q,
+    const uint16_t* latent, const uint16_t* rope_key,
+    const rk_npu_rk3562_mla_weights* weights, const float* gate, int causal_offset,
+    const uint8_t* mask, float* output);
+int rk_npu_rk3562_mla_absorbed_f16_packed(
+    rk_npu_iommu_domain* domain, int queries, int keys, const uint16_t* Q,
+    const uint16_t* latent, const uint16_t* rope_key,
+    const rk_npu_rk3562_mla_weights* weights, const float* gate, int causal_offset,
+    const uint8_t* mask, float* output);
 
 /* Prequantized INT8 activations. row_scales[rows] must be finite and positive.
  * Gate/up consumes the supplied signed codes directly; down still requantizes

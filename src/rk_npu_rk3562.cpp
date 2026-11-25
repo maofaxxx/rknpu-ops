@@ -1384,9 +1384,19 @@ extern "C" int rk_npu_rk3562_f16f16f16(
     // The DPU FP16 output cube only emits one eight-channel surface per
     // elementwise pass; wider N must use the FP32 accumulator with a single
     // CPU rounding instead of the truncated half-output layout.
-    if (K <= int(k_tile_cap(TilePrecision::FP16)) && N <= 8)
-        return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, a, b, c,
-            epilogue, TilePrecision::FP16, op, op == RK_NPU_FUSE_NONE ? nullptr : operand);
+    if (K <= int(k_tile_cap(TilePrecision::FP16))) {
+        if (N <= 8)
+            return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, a, b, c,
+                epilogue, TilePrecision::FP16, op, op == RK_NPU_FUSE_NONE ? nullptr : operand);
+        // Wide N: let the DPU apply MUL/ADD to the FP32 accumulator and round
+        // once. Larger K keeps the CPU epilogue so split-K applies the operand
+        // exactly once.
+        if (op != RK_NPU_FUSE_NONE)
+            return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c,
+                [](float value, size_t, size_t) {
+                    return rknpu2_matmul_open::bits::float_to_half(value);
+                }, TilePrecision::FP16, op, operand);
+    }
     return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c, epilogue);
 }
 
@@ -1586,6 +1596,47 @@ int i4_codes_packed(rk_npu_iommu_domain* domain, int M, int N, int K,
     return run_quant_codes<float>(domain, M, N, K, codes, nullptr, row_scales, col_scales,
                                   c, quant_scratch(p, tile_m, p->tile_n), &src,
                                   p->tile_k, tile_m, p->tile_n);
+}
+
+namespace {
+
+const PackedBImpl* packed_fp16_handle(const rk_npu_rk3562_packed_b* packed, int N, int K) {
+    if (!packed || !packed->impl) return nullptr;
+    const auto* p = static_cast<const PackedBImpl*>(packed->impl);
+    if (!p->uploaded || p->precision != TilePrecision::FP16 || p->N != N || p->K != K ||
+        p->segments.empty() || p->tiles_per_segment == 0 || p->tile_bytes == 0)
+        return nullptr;
+    return p;
+}
+
+}  // namespace
+
+int f16f16f32_packed_b(rk_npu_iommu_domain* domain, int M, int N, int K,
+                       const uint16_t* a, const rk_npu_rk3562_packed_b* packed, float* c) {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || !c) return RK_NPU_ERR_PARAM;
+    const auto* p = packed_fp16_handle(packed, N, K);
+    if (!p) return RK_NPU_ERR_PARAM;
+    const size_t tile_m = quant_tile_m(M);
+    const BSource src = quant_source(p);
+    return run_gemm<uint16_t, float>(domain, M, N, K, 1, a, nullptr, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+        RK_NPU_FUSE_NONE, nullptr, quant_scratch(p, tile_m, p->tile_n), false, nullptr,
+        &src, p->tile_k, tile_m, p->tile_n);
+}
+
+int f16f16f16_packed_b(rk_npu_iommu_domain* domain, int M, int N, int K,
+                       const uint16_t* a, const rk_npu_rk3562_packed_b* packed, uint16_t* c) {
+    if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || !c) return RK_NPU_ERR_PARAM;
+    const auto* p = packed_fp16_handle(packed, N, K);
+    if (!p) return RK_NPU_ERR_PARAM;
+    const size_t tile_m = quant_tile_m(M);
+    const BSource src = quant_source(p);
+    return run_gemm<uint16_t, float>(domain, M, N, K, 1, a, nullptr, c,
+        [](float value, size_t, size_t) {
+            return rknpu2_matmul_open::bits::float_to_half(value);
+        }, TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr,
+        quant_scratch(p, tile_m, p->tile_n), false, nullptr, &src, p->tile_k, tile_m,
+        p->tile_n);
 }
 
 }  // namespace rknpu2_matmul_open::rk3562

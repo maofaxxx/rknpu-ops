@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <vector>
 
@@ -15,6 +16,31 @@
 #include <arm_neon.h>
 #define RK_NPU_ATTENTION_NEON 1
 #endif
+
+struct rk_npu_rk3562_mla_weights {
+    rk_npu_iommu_domain* domain;
+    std::vector<uint16_t> host;
+    rk_npu_rk3562_packed_b* expanded[16]{};
+    rk_npu_rk3562_packed_b* query[16]{};
+    rk_npu_rk3562_packed_b* value[16]{};
+    bool expanded_ready = false;
+    bool absorbed_ready = false;
+    std::mutex mutex;
+
+    rk_npu_rk3562_mla_weights(rk_npu_iommu_domain* owner, const uint16_t* kv_b)
+        : domain(owner), host(kv_b, kv_b + 16 * 2 * 128 * 512) {
+        rknpu2_matmul_open::detail::retain_domain(owner);
+    }
+    ~rk_npu_rk3562_mla_weights() {
+        for (auto*& handle : expanded)
+            if (handle) rk_npu_rk3562_packed_b_free(handle);
+        for (auto*& handle : query)
+            if (handle) rk_npu_rk3562_packed_b_free(handle);
+        for (auto*& handle : value)
+            if (handle) rk_npu_rk3562_packed_b_free(handle);
+        rknpu2_matmul_open::detail::release_domain(domain);
+    }
+};
 
 namespace {
 
@@ -59,6 +85,92 @@ bool finite_half(const uint16_t* data, size_t count) {
     return std::all_of(data, data + count, [](uint16_t value) {
         return (value & 0x7c00u) != 0x7c00u;
     });
+}
+
+int build_mla_expanded(const rk_npu_rk3562_mla_weights* weights) {
+    auto* w = const_cast<rk_npu_rk3562_mla_weights*>(weights);
+    std::lock_guard<std::mutex> lock(w->mutex);
+    if (w->expanded_ready) return RK_NPU_OK;
+    constexpr int Heads = 16, Content = 128, Latent = 512, Cols = 2 * Content;
+    std::vector<uint16_t> transposed(size_t(Latent) * Cols);
+    int rc = RK_NPU_OK;
+    for (int h = 0; h < Heads && rc == RK_NPU_OK; ++h) {
+        for (int col = 0; col < Cols; ++col)
+            for (int channel = 0; channel < Latent; ++channel)
+                transposed[size_t(channel) * Cols + col] =
+                    w->host[(size_t(h) * Cols + col) * Latent + channel];
+        auto* handle = rk_npu_rk3562_packed_b_create(w->domain, Cols, Latent);
+        if (!handle) {
+            rc = RK_NPU_ERR_NOMEM;
+            break;
+        }
+        rc = rk_npu_rk3562_packed_b_upload(handle, transposed.data());
+        if (rc != RK_NPU_OK) {
+            rk_npu_rk3562_packed_b_free(handle);
+            break;
+        }
+        w->expanded[h] = handle;
+    }
+    if (rc != RK_NPU_OK) {
+        for (auto*& handle : w->expanded) {
+            if (handle) rk_npu_rk3562_packed_b_free(handle);
+            handle = nullptr;
+        }
+        return rc;
+    }
+    w->expanded_ready = true;
+    return RK_NPU_OK;
+}
+
+int build_mla_absorbed(const rk_npu_rk3562_mla_weights* weights) {
+    auto* w = const_cast<rk_npu_rk3562_mla_weights*>(weights);
+    std::lock_guard<std::mutex> lock(w->mutex);
+    if (w->absorbed_ready) return RK_NPU_OK;
+    constexpr int Heads = 16, Content = 128, Latent = 512, Cols = 2 * Content;
+    std::vector<uint16_t> transposed(size_t(Latent) * Content);
+    int rc = RK_NPU_OK;
+    for (int h = 0; h < Heads && rc == RK_NPU_OK; ++h) {
+        auto* query = rk_npu_rk3562_packed_b_create(w->domain, Latent, Content);
+        if (!query) {
+            rc = RK_NPU_ERR_NOMEM;
+            break;
+        }
+        rc = rk_npu_rk3562_packed_b_upload(
+            query, w->host.data() + size_t(h) * Cols * Latent);
+        if (rc != RK_NPU_OK) {
+            rk_npu_rk3562_packed_b_free(query);
+            break;
+        }
+        for (int d = 0; d < Content; ++d)
+            for (int channel = 0; channel < Latent; ++channel)
+                transposed[size_t(channel) * Content + d] =
+                    w->host[(size_t(h) * Cols + Content + d) * Latent + channel];
+        auto* value = rk_npu_rk3562_packed_b_create(w->domain, Content, Latent);
+        if (!value) {
+            rk_npu_rk3562_packed_b_free(query);
+            rc = RK_NPU_ERR_NOMEM;
+            break;
+        }
+        rc = rk_npu_rk3562_packed_b_upload(value, transposed.data());
+        if (rc != RK_NPU_OK) {
+            rk_npu_rk3562_packed_b_free(query);
+            rk_npu_rk3562_packed_b_free(value);
+            break;
+        }
+        w->query[h] = query;
+        w->value[h] = value;
+    }
+    if (rc != RK_NPU_OK) {
+        for (int h = 0; h < Heads; ++h) {
+            if (w->query[h]) rk_npu_rk3562_packed_b_free(w->query[h]);
+            if (w->value[h]) rk_npu_rk3562_packed_b_free(w->value[h]);
+            w->query[h] = nullptr;
+            w->value[h] = nullptr;
+        }
+        return rc;
+    }
+    w->absorbed_ready = true;
+    return RK_NPU_OK;
 }
 
 
@@ -172,13 +284,24 @@ int attention(
 
 int project_mla_kv(rk_npu_iommu_domain* domain, int head, int keys, const uint16_t* latent,
                    const uint16_t* rope, const uint16_t* weights, uint16_t* transposed,
-                   uint16_t* projected, uint16_t* k, uint16_t* v) {
+                   uint16_t* projected, uint16_t* k, uint16_t* v,
+                   const rk_npu_rk3562_mla_weights* packed = nullptr) {
     constexpr int Content = 128, Rope = 64, Latent = 512, QK = Content + Rope;
-    for (int col = 0; col < 2 * Content; ++col)
-        for (int channel = 0; channel < Latent; ++channel)
-            transposed[channel * 2 * Content + col] = weights[(head * 2 * Content + col) * Latent + channel];
-    const int result = rk_npu_rk3562_f16f16f16(domain, keys, 2 * Content, Latent, 1,
-        latent, transposed, RK_NPU_FUSE_NONE, nullptr, projected);
+    int result;
+    if (packed) {
+        if (packed->domain != domain) return RK_NPU_ERR_PARAM;
+        result = build_mla_expanded(packed);
+        if (result != RK_NPU_OK) return result;
+        result = rknpu2_matmul_open::rk3562::f16f16f16_packed_b(
+            domain, keys, 2 * Content, Latent, latent, packed->expanded[head], projected);
+    } else {
+        for (int col = 0; col < 2 * Content; ++col)
+            for (int channel = 0; channel < Latent; ++channel)
+                transposed[channel * 2 * Content + col] =
+                    weights[(head * 2 * Content + col) * Latent + channel];
+        result = rk_npu_rk3562_f16f16f16(domain, keys, 2 * Content, Latent, 1,
+            latent, transposed, RK_NPU_FUSE_NONE, nullptr, projected);
+    }
     if (result != RK_NPU_OK) return result;
     if (!finite_half(projected, size_t(keys) * 2 * Content)) return RK_NPU_ERR_PARAM;
     for (int token = 0; token < keys; ++token) {
@@ -241,31 +364,38 @@ extern "C" int rk_npu_rk3562_attention_f16_half(
     return RK_NPU_ERR_NOMEM;
 }
 
-extern "C" int rk_npu_rk3562_mla_expanded_f16(
+namespace {
+
+int mla_expanded_impl(
     rk_npu_iommu_domain* domain, int queries, int keys, const uint16_t* q,
     const uint16_t* latent, const uint16_t* rope_key, const uint16_t* kv_b,
-    const float* gate, int causal_offset, const uint8_t* mask, float* output) try {
+    const rk_npu_rk3562_mla_weights* packed_weights, const float* gate,
+    int causal_offset, const uint8_t* mask, float* output) {
     constexpr int Heads = 16, Content = 128, Rope = 64, Latent = 512;
     constexpr int QK = Content + Rope;
-    if (!domain || queries <= 0 || keys <= 0 || !q || !latent || !rope_key || !kv_b ||
-        !output || causal_offset < -1 ||
+    if (!domain || queries <= 0 || keys <= 0 || !q || !latent || !rope_key ||
+        (!kv_b && !packed_weights) || !output || causal_offset < -1 ||
         uint64_t(queries) * Heads * QK > PTRDIFF_MAX / sizeof(float) ||
         uint64_t(keys) * Latent > PTRDIFF_MAX / sizeof(uint16_t))
         return RK_NPU_ERR_PARAM;
-    if (!finite_half(q, size_t(queries) * Heads * QK) || !finite_half(latent, size_t(keys) * Latent) ||
-        !finite_half(rope_key, size_t(keys) * Rope) || !finite_half(kv_b, Heads * 2 * Content * Latent))
+    if (!finite_half(q, size_t(queries) * Heads * QK) ||
+        !finite_half(latent, size_t(keys) * Latent) ||
+        !finite_half(rope_key, size_t(keys) * Rope) ||
+        (!packed_weights && !finite_half(kv_b, Heads * 2 * Content * Latent)))
         return RK_NPU_ERR_PARAM;
     if (gate && !std::all_of(gate, gate + size_t(queries) * Heads,
                              [](float value) { return std::isfinite(value); }))
         return RK_NPU_ERR_PARAM;
 
-    std::vector<uint16_t> transposed(Latent * 2 * Content), projected(size_t(keys) * 2 * Content);
+    std::vector<uint16_t> transposed(packed_weights ? 0 : Latent * 2 * Content);
+    std::vector<uint16_t> projected(size_t(keys) * 2 * Content);
     std::vector<uint16_t> head_q(size_t(queries) * QK), head_k(size_t(keys) * QK);
     std::vector<uint16_t> head_v(size_t(keys) * Content);
     std::vector<float> head_output(size_t(queries) * Content);
     for (int h = 0; h < Heads; ++h) {
         int rc = project_mla_kv(domain, h, keys, latent, rope_key, kv_b,
-            transposed.data(), projected.data(), head_k.data(), head_v.data());
+            transposed.data(), projected.data(), head_k.data(), head_v.data(),
+            packed_weights);
         if (rc != RK_NPU_OK) return rc;
         for (int token = 0; token < queries; ++token)
             std::copy_n(q + (size_t(token) * Heads + h) * QK, QK, head_q.data() + size_t(token) * QK);
@@ -275,6 +405,27 @@ extern "C" int rk_npu_rk3562_mla_expanded_f16(
         store_mla_head(queries, h, gate, head_output.data(), output);
     }
     return RK_NPU_OK;
+}
+
+}  // namespace
+
+extern "C" int rk_npu_rk3562_mla_expanded_f16(
+    rk_npu_iommu_domain* domain, int queries, int keys, const uint16_t* q,
+    const uint16_t* latent, const uint16_t* rope_key, const uint16_t* kv_b,
+    const float* gate, int causal_offset, const uint8_t* mask, float* output) try {
+    return mla_expanded_impl(domain, queries, keys, q, latent, rope_key, kv_b,
+                             nullptr, gate, causal_offset, mask, output);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_mla_expanded_f16_packed(
+    rk_npu_iommu_domain* domain, int queries, int keys, const uint16_t* q,
+    const uint16_t* latent, const uint16_t* rope_key,
+    const rk_npu_rk3562_mla_weights* packed_weights, const float* gate,
+    int causal_offset, const uint8_t* mask, float* output) try {
+    return mla_expanded_impl(domain, queries, keys, q, latent, rope_key, nullptr,
+                             packed_weights, gate, causal_offset, mask, output);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
@@ -284,26 +435,32 @@ int mla_absorbed(
     rk_npu_iommu_domain* domain, int queries, int keys, const uint16_t* q,
     const uint16_t* latent, const uint16_t* rope_key, const uint16_t* kv_b,
     const float* gate, int causal_offset, const uint8_t* mask, float* output, const PackedKv* packed_key, const PackedKv* packed_value,
-    AttentionScratch* scratch) {
+    AttentionScratch* scratch, const rk_npu_rk3562_mla_weights* packed_weights = nullptr) {
     const bool resident = packed_key && packed_value;
     constexpr int Heads = 16, Content = 128, Rope = 64, Latent = 512;
     constexpr int QK = Content + Rope, Absorbed = Latent + Rope;
-    if (!domain || queries <= 0 || keys <= 0 || !q || (!resident && (!latent || !rope_key)) || !kv_b ||
-        !output || causal_offset < -1 ||
+    if (!domain || queries <= 0 || keys <= 0 || !q || (!resident && (!latent || !rope_key)) ||
+        (!kv_b && !packed_weights) || !output || causal_offset < -1 ||
         uint64_t(queries) * Heads * QK > PTRDIFF_MAX / sizeof(float) ||
         uint64_t(keys) * Absorbed > PTRDIFF_MAX / sizeof(uint16_t))
         return RK_NPU_ERR_PARAM;
     if (!finite_half(q, size_t(queries) * Heads * QK) || (!resident && (!finite_half(latent, size_t(keys) * Latent) ||
-        !finite_half(rope_key, size_t(keys) * Rope) || !finite_half(kv_b, Heads * 2 * Content * Latent))))
+        !finite_half(rope_key, size_t(keys) * Rope) ||
+        (!packed_weights && !finite_half(kv_b, Heads * 2 * Content * Latent)))))
         return RK_NPU_ERR_PARAM;
     if (gate && !std::all_of(gate, gate + size_t(queries) * Heads,
                              [](float value) { return std::isfinite(value); }))
         return RK_NPU_ERR_PARAM;
+    if (packed_weights) {
+        if (packed_weights->domain != domain) return RK_NPU_ERR_PARAM;
+        const int rc = build_mla_absorbed(packed_weights);
+        if (rc != RK_NPU_OK) return rc;
+    }
 
     std::vector<uint16_t> key;
     std::vector<uint16_t> content_q(size_t(queries) * Content), query_proj(size_t(queries) * Latent);
     std::vector<uint16_t> absorbed_q(size_t(queries) * Absorbed), rounded_u(size_t(queries) * Latent);
-    std::vector<uint16_t> transposed(Latent * Content);
+    std::vector<uint16_t> transposed(packed_weights ? 0 : Latent * Content);
     std::vector<float> u(rounded_u.size()), head_output(size_t(queries) * Content);
     if (!resident) {
         key.resize(size_t(keys) * Absorbed);
@@ -313,12 +470,17 @@ int mla_absorbed(
         }
     }
     for (int h = 0; h < Heads; ++h) {
-        const uint16_t* w_k = kv_b + h * 2 * Content * Latent;
-        const uint16_t* w_v = w_k + Content * Latent;
+        const uint16_t* w_k = kv_b ? kv_b + h * 2 * Content * Latent : nullptr;
+        const uint16_t* w_v = w_k ? w_k + Content * Latent : nullptr;
         for (int t = 0; t < queries; ++t)
             std::copy_n(q + (size_t(t) * Heads + h) * QK, Content, content_q.data() + size_t(t) * Content);
-        int rc = rk_npu_rk3562_f16f16f16(domain, queries, Latent, Content, 1, content_q.data(), w_k,
-                                         RK_NPU_FUSE_NONE, nullptr, query_proj.data());
+        int rc = packed_weights
+            ? rknpu2_matmul_open::rk3562::f16f16f16_packed_b(
+                  domain, queries, Latent, Content, content_q.data(),
+                  packed_weights->query[h], query_proj.data())
+            : rk_npu_rk3562_f16f16f16(domain, queries, Latent, Content, 1,
+                                      content_q.data(), w_k, RK_NPU_FUSE_NONE, nullptr,
+                                      query_proj.data());
         if (rc != RK_NPU_OK) return rc;
         for (int t = 0; t < queries; ++t) {
             std::copy_n(query_proj.data() + size_t(t) * Latent, Latent, absorbed_q.data() + size_t(t) * Absorbed);
@@ -331,11 +493,17 @@ int mla_absorbed(
         if (rc != RK_NPU_OK) return rc;
         std::transform(u.begin(), u.end(), rounded_u.begin(), rknpu2_matmul_open::bits::float_to_half);
         if (!finite_half(rounded_u.data(), rounded_u.size())) return RK_NPU_ERR_PARAM;
-        for (int d = 0; d < Content; ++d)
-            for (int k = 0; k < Latent; ++k)
-                transposed[k * Content + d] = w_v[d * Latent + k];
-        rc = rk_npu_rk3562_f16f16f32(domain, queries, Content, Latent, 1,
-                                     rounded_u.data(), transposed.data(), head_output.data());
+        if (packed_weights) {
+            rc = rknpu2_matmul_open::rk3562::f16f16f32_packed_b(
+                domain, queries, Content, Latent, rounded_u.data(),
+                packed_weights->value[h], head_output.data());
+        } else {
+            for (int d = 0; d < Content; ++d)
+                for (int k = 0; k < Latent; ++k)
+                    transposed[k * Content + d] = w_v[d * Latent + k];
+            rc = rk_npu_rk3562_f16f16f32(domain, queries, Content, Latent, 1,
+                                         rounded_u.data(), transposed.data(), head_output.data());
+        }
         if (rc != RK_NPU_OK) return rc;
         store_mla_head(queries, h, gate, head_output.data(), output);
     }
@@ -349,6 +517,31 @@ extern "C" int rk_npu_rk3562_mla_absorbed_f16(
     const float* gate, int causal_offset, const uint8_t* mask, float* output) try {
     return mla_absorbed(domain, queries, keys, q, latent, rope_key, kv_b,
                         gate, causal_offset, mask, output, nullptr, nullptr, nullptr);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" rk_npu_rk3562_mla_weights* rk_npu_rk3562_mla_weights_create(
+    rk_npu_iommu_domain* domain, const uint16_t* kv_b) try {
+    if (!domain || !domain->ctx || !kv_b || !finite_half(kv_b, 16 * 2 * 128 * 512))
+        return nullptr;
+    return new (std::nothrow) rk_npu_rk3562_mla_weights(domain, kv_b);
+} catch (const std::bad_alloc&) {
+    return nullptr;
+}
+
+extern "C" void rk_npu_rk3562_mla_weights_free(rk_npu_rk3562_mla_weights* weights) {
+    delete weights;
+}
+
+extern "C" int rk_npu_rk3562_mla_absorbed_f16_packed(
+    rk_npu_iommu_domain* domain, int queries, int keys, const uint16_t* q,
+    const uint16_t* latent, const uint16_t* rope_key,
+    const rk_npu_rk3562_mla_weights* packed_weights, const float* gate,
+    int causal_offset, const uint8_t* mask, float* output) try {
+    return mla_absorbed(domain, queries, keys, q, latent, rope_key, nullptr,
+                        gate, causal_offset, mask, output, nullptr, nullptr, nullptr,
+                        packed_weights);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
@@ -407,6 +600,9 @@ struct rk_npu_rk3562_mla_cache {
     rk_npu_rk3562_mla_cache(rk_npu_iommu_domain* domain, int capacity, bool absorbed, const uint16_t* kv_b)
         : owner(domain), capacity(capacity), absorbed(absorbed), allocated(std::min(capacity, int(KvTile))),
           weights(kv_b, kv_b + MlaWeights) {}
+    ~rk_npu_rk3562_mla_cache() {
+        if (packed) rk_npu_rk3562_mla_weights_free(packed);
+    }
 
     RetainedDomain owner;
     const int capacity;
@@ -416,6 +612,7 @@ struct rk_npu_rk3562_mla_cache {
     bool poisoned = false;
     mutable std::mutex mutex;
     std::vector<uint16_t> weights;
+    rk_npu_rk3562_mla_weights* packed = nullptr;
     PackedKv key, value;
     AttentionScratch scratch;
 };
@@ -615,6 +812,7 @@ extern "C" rk_npu_rk3562_mla_cache* rk_npu_rk3562_mla_cache_create(
     if (cache->key.allocate(domain, heads, cache->allocated, absorbed ? MlaAbsorbed : MlaQK, true, false) != RK_NPU_OK ||
         cache->value.allocate(domain, heads, cache->allocated, absorbed ? MlaLatent : MlaContent, false, false) != RK_NPU_OK)
         return nullptr;
+    cache->packed = rk_npu_rk3562_mla_weights_create(domain, kv_b);
     return cache.release();
 } catch (const std::bad_alloc&) {
     return nullptr;
@@ -664,7 +862,7 @@ extern "C" int rk_npu_rk3562_mla_cached_f16(
     if (cache->absorbed)
         return mla_absorbed(cache->owner.domain, queries, cache->length, q, nullptr,
                             nullptr, cache->weights.data(), gate, causal_offset, mask, output,
-                            &cache->key, &cache->value, &cache->scratch);
+                            &cache->key, &cache->value, &cache->scratch, cache->packed);
 
     std::vector<uint16_t> head_q(size_t(queries) * MlaQK);
     std::vector<float> head_output(size_t(queries) * MlaContent);
