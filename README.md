@@ -207,6 +207,15 @@ and writes FP16 directly. INT8 GEMM uses K tiles up to 8192. Direct GEMM
 submits up to 16 tiles per command chain. Split-K epilogues, GELU, softmax and routing use CPU
 stages. W8/W4 MoE accepts FP32 or INT8 activations with per-token scales.
 
+Plain FP16 GEMM uses the vendor matmul task geometry when N >= 256, K is
+32-element aligned and N is 8-element aligned: one resident full-N B is
+streamed while A is split into at most 384-row chunks that fit the 192 KiB
+CBUF budget. This removes N and K tiling from the common projection/FFN
+shapes. On the board, 1024x1024x1024 rose from about 40 to about 200 GFLOPS
+with bit-identical output to the tiled path. `cfg.wide=1` forces the wide
+schedule even when explicit tiles are supplied, `cfg.wide=-1` keeps the
+fixed-tile path, and `RK_NPU_GEMM_NO_WIDE=1` disables it globally.
+
 Attention and MLA offer stateless calls and FP16 KV caches in NPU-visible DDR
 GEM buffers. Caches grow as needed up to the caller-provided capacity. QK/PV tasks read the packed cache directly
 and submit up to 16 FP16 GEMM tiles in one NPU command chain. Split-K partial

@@ -62,6 +62,29 @@ bool gemm_plan_edges(rk_npu_iommu_domain* domain, const char* device) {
             return false;
     }
 
+    {
+        // Automatic full-N/full-K schedule: 300 rows split into two 192-row
+        // A chunks, with one resident full-width B and no N/K tiling.
+        rk_npu_rk3562_gemm_config wide{};
+        wide.M = 300; wide.N = 768; wide.K = 512;
+        wide.core_mask = 1; wide.dynamic_b = 0;
+        auto wide_plan = make_plan(domain, wide);
+        std::vector<uint16_t> wa(300 * 512, float_to_half(0.5f));
+        std::vector<uint16_t> wb(512 * 768, float_to_half(0.25f));
+        std::vector<float> wc(300 * 768);
+        if (!wide_plan || rk_npu_rk3562_gemm_plan_pack_b(wide_plan.get(), wb.data()) ||
+            rk_npu_rk3562_gemm_plan_run(wide_plan.get(), 300, wa.data(), wc.data()) ||
+            !std::all_of(wc.begin(), wc.end(), [](float x) { return x == 64.0f; }))
+            return false;
+        const rk_npu_rk3562_packed_b_config wcfg{768, 512, 256, 768, 0, 0};
+        std::unique_ptr<rk_npu_rk3562_packed_b, decltype(&rk_npu_rk3562_packed_b_free)> wp(
+            rk_npu_rk3562_packed_b_create_config(domain, &wcfg), rk_npu_rk3562_packed_b_free);
+        if (!wp || rk_npu_rk3562_packed_b_upload(wp.get(), wb.data()) ||
+            rk_npu_rk3562_gemm_run_packed(wide_plan.get(), 300, wa.data(), wp.get(), wc.data()) ||
+            !std::all_of(wc.begin(), wc.end(), [](float x) { return x == 64.0f; }))
+            return false;
+    }
+
     const rk_npu_rk3562_packed_b_config packed_cfg{N, K, cfg.tile_m, cfg.tile_n, cfg.k_tile, 0};
     auto make_weights = [&packed_cfg](rk_npu_iommu_domain* owner) {
         return std::unique_ptr<rk_npu_rk3562_packed_b, decltype(&rk_npu_rk3562_packed_b_free)>(

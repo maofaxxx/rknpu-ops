@@ -223,7 +223,14 @@ void rk_npu_rk3562_packed_b_free(rk_npu_rk3562_packed_b* packed_b);
  * at most the cap.  k_tile=-1 requests full K in one slice, allowed only
  * when align_up(K, 32) fits the cap.  split_k>0 selects an explicit slice
  * count and is mutually exclusive with k_tile.  RK3562 has one NPU core,
- * so core_mask must be 0 or 1; the field exists for API parity. */
+ * so core_mask must be 0 or 1; the field exists for API parity.
+ *
+ * Plain FP16 GEMM with N >= 256, N % 8 == 0 and K % 32 == 0 defaults to the
+ * vendor matmul geometry: one resident full-N B is streamed while A is split
+ * into at most 384-row chunks (192 KiB CBUF).  This is selected automatically
+ * when tile_m, tile_n and k_tile are left at zero.  Set wide=1 to force it
+ * with explicit tile values, or wide=-1 to keep the fixed-tile path.
+ * RK_NPU_GEMM_NO_WIDE=1 disables the automatic schedule globally. */
 typedef struct {
     int M, N, K;
     int k_tile;
@@ -234,6 +241,7 @@ typedef struct {
     int tile_n;      /* 0 = 128 */
     int op;          /* 0 = none, 1 = MUL, 2 = ADD (rk_npu_fuse_op) */
     int gelu;        /* 1 = FP32 bias + tanh GELU after accumulation */
+    int wide;        /* 0 = auto full-N/K for plain FP16, 1 = force, -1 = disable */
 } rk_npu_rk3562_gemm_config;
 
 typedef struct {
