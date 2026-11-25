@@ -14,10 +14,9 @@ using rknpu2_matmul_open::bits::float_to_half;
 
 #define REQUIRE(expr) do { if (!(expr)) { std::fprintf(stderr, "%s:%d %s\n", __func__, __LINE__, #expr); return false; } } while (false)
 
-bool attention_cache(rk_npu_iommu_domain* domain) {
-    // K=259 spans two command chains with a partial final tile. Truncation
-    // then reuses the same workspace with a shorter chain.
-    constexpr int H = 4, KV = 2, D = 33, Q = 2, K = 259, Prefix = 31;
+bool attention_cache(rk_npu_iommu_domain* domain, int K = 259) {
+    // Exercise promotion, tail tiles, and reuse after truncation.
+    constexpr int H = 4, KV = 2, D = 33, Q = 2, Prefix = 31;
     std::unique_ptr<rk_npu_rk3562_kv_cache, decltype(&rk_npu_rk3562_kv_cache_free)>
         cache(rk_npu_rk3562_kv_cache_create(domain, K, KV, D), rk_npu_rk3562_kv_cache_free);
     REQUIRE(cache);
@@ -67,8 +66,8 @@ bool attention_cache(rk_npu_iommu_domain* domain) {
     return true;
 }
 
-bool mla_cache(rk_npu_iommu_domain* domain, bool absorbed) {
-    constexpr int H = 16, Q = 2, K = 3, QK = 192, D = 128, L = 512, R = 64;
+bool mla_cache(rk_npu_iommu_domain* domain, bool absorbed, int K = 3) {
+    constexpr int H = 16, Q = 2, QK = 192, D = 128, L = 512, R = 64;
     std::vector<uint16_t> q(Q * H * QK), latent(K * L), rope(K * R), w(H * 2 * D * L);
     std::vector<float> gate(Q*H), expected(Q*H*D), output(expected.size());
     for (size_t i = 0; i < q.size(); ++i) q[i] = float_to_half(float(int(i%17)-8)/8);
@@ -82,20 +81,20 @@ bool mla_cache(rk_npu_iommu_domain* domain, bool absorbed) {
         cache(rk_npu_rk3562_mla_cache_create(domain,K,absorbed,w.data()), rk_npu_rk3562_mla_cache_free);
     REQUIRE(cache);
     const auto run = absorbed ? rk_npu_rk3562_mla_absorbed_f16 : rk_npu_rk3562_mla_expanded_f16;
-    REQUIRE(!rk_npu_rk3562_mla_cache_load(cache.get(), 2, latent.data(), rope.data()));
-    REQUIRE(!rk_npu_rk3562_mla_cache_append(cache.get(), 1, latent.data()+2*L, rope.data()+2*R));
+    REQUIRE(!rk_npu_rk3562_mla_cache_load(cache.get(), K-1, latent.data(), rope.data()));
+    REQUIRE(!rk_npu_rk3562_mla_cache_append(cache.get(), 1, latent.data()+(K-1)*L, rope.data()+(K-1)*R));
     REQUIRE(rk_npu_rk3562_mla_cache_length(cache.get()) == K);
     auto equal_prefix = [&](int keys, int offset) {
         return !run(domain,Q,keys,q.data(),latent.data(),rope.data(),w.data(),gate.data(),offset,nullptr,expected.data()) &&
                !rk_npu_rk3562_mla_cached_f16(cache.get(),Q,q.data(),gate.data(),offset,nullptr,output.data()) &&
                output == expected;
     };
-    REQUIRE(equal_prefix(3, 1));
-    REQUIRE(!rk_npu_rk3562_mla_cache_truncate(cache.get(), 2));
-    REQUIRE(equal_prefix(2, -1));
-    latent[2*L] = float_to_half(2.0f);
-    REQUIRE(!rk_npu_rk3562_mla_cache_append(cache.get(), 1, latent.data()+2*L, rope.data()+2*R));
-    REQUIRE(equal_prefix(3, -1));
+    REQUIRE(equal_prefix(K, 1));
+    REQUIRE(!rk_npu_rk3562_mla_cache_truncate(cache.get(), K-1));
+    REQUIRE(equal_prefix(K-1, -1));
+    latent[(K-1)*L] = float_to_half(2.0f);
+    REQUIRE(!rk_npu_rk3562_mla_cache_append(cache.get(), 1, latent.data()+(K-1)*L, rope.data()+(K-1)*R));
+    REQUIRE(equal_prefix(K, -1));
     REQUIRE(rk_npu_rk3562_mla_cache_load(cache.get(), K+1, latent.data(), rope.data()) == RK_NPU_ERR_NOMEM);
     REQUIRE(rk_npu_rk3562_mla_cache_length(cache.get()) == K);
     std::printf("MLA %s cache load/append/truncate/rewrite PASS\n", absorbed ? "absorbed" : "expanded");
@@ -235,6 +234,10 @@ int main(int argc, char** argv) {
     bool ok = attention_cache(domain.get());
     ok = mla_cache(domain.get(),false) && ok;
     ok = mla_cache(domain.get(),true) && ok;
+    // Cross the wide-layout threshold with a one-token MLA append.
+    ok = attention_cache(domain.get(), 513) && ok;
+    ok = mla_cache(domain.get(),false, 128) && ok;
+    ok = mla_cache(domain.get(),true, 128) && ok;
     ok = gdn_case(domain.get(),{4,2,4,19,17,RK_NPU_GDN_TF32,RK_NPU_GDN_HEAD_INTERLEAVED}) && ok;
     ok = gdn_case(domain.get(),{4,2,4,19,17,RK_NPU_GDN_COMPENSATED_TF32,RK_NPU_GDN_HEAD_GROUPED}) && ok;
     ok = gdn_case(domain.get(),{2,16,32,128,128,RK_NPU_GDN_TF32,RK_NPU_GDN_HEAD_GROUPED}) && ok;

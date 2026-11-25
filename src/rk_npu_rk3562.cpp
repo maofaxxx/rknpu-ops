@@ -526,29 +526,29 @@ int submit_chain(TileBuffers& buffers, size_t count) {
 }
 
 int run_resident_gemm(TileBuffers& buffers, int M, int N, int K,
-                      const uint16_t* a, const PackedKv& b, int head, float* c) {
-    const size_t k_tiles = (size_t(K) + TileK - 1) / TileK;
-    const size_t n_tiles = (size_t(N) + TileN - 1) / TileN;
+                      const uint16_t* a, const PackedKv& b, int head, float* c, size_t slots) {
+    const size_t k_tiles = (size_t(K) + buffers.tile_k - 1) / buffers.tile_k;
+    const size_t n_tiles = (size_t(N) + buffers.tile_n - 1) / buffers.tile_n;
     const size_t tile_count = n_tiles * k_tiles;
     const size_t stride = buffers.command_stride;
     auto* inputs = static_cast<uint16_t*>(buffers.a.vaddr);
     const auto* outputs = static_cast<const float*>(buffers.c.vaddr);
     auto* commands = static_cast<uint64_t*>(buffers.commands.vaddr);
-    for (size_t m = 0; m < size_t(M); m += TileM) {
-        const size_t rows = std::min(TileM, size_t(M) - m);
-        for (size_t first = 0; first < tile_count; first += ChainSlots) {
-            const size_t count = std::min(ChainSlots, tile_count - first);
+    for (size_t m = 0; m < size_t(M); m += buffers.tile_m) {
+        const size_t rows = std::min(buffers.tile_m, size_t(M) - m);
+        for (size_t first = 0; first < tile_count; first += slots) {
+            const size_t count = std::min(slots, tile_count - first);
             for (size_t i = 0; i < count; ++i) {
-                const size_t n = (first + i) / k_tiles * TileN;
-                const size_t k = (first + i) % k_tiles * TileK;
-                const size_t reduction = std::min(TileK, size_t(K) - k);
-                auto* input = inputs + i * TileM * TileK;
+                const size_t n = (first + i) / k_tiles * buffers.tile_n;
+                const size_t k = (first + i) % k_tiles * buffers.tile_k;
+                const size_t reduction = std::min(buffers.tile_k, size_t(K) - k);
+                auto* input = inputs + i * buffers.tile_m * buffers.tile_k;
                 for (size_t row = 0; row < rows; ++row) {
-                    auto* dst = input + row * TileK;
+                    auto* dst = input + row * buffers.tile_k;
                     std::copy_n(a + (m + row) * K + k, reduction, dst);
-                    std::fill(dst + reduction, dst + TileK, uint16_t(0));
+                    std::fill(dst + reduction, dst + buffers.tile_k, uint16_t(0));
                 }
-                std::fill(input + rows * TileK, input + TileM * TileK, uint16_t(0));
+                std::fill(input + rows * buffers.tile_k, input + buffers.tile_m * buffers.tile_k, uint16_t(0));
 
                 auto* slot = commands + i * stride;
                 slot[buffers.weight_word] = E(0x0201, WeightAddressReg, uint32_t(b.dma_address(head, n, k)));
@@ -556,16 +556,16 @@ int run_resident_gemm(TileBuffers& buffers, int M, int N, int K,
             const int result = submit_chain(buffers, count);
             if (result != RK_NPU_OK) return result;
 
-            // Preserve the original FP32 split-K accumulation order across chains.
+            // Accumulate each output tile in FP32 across its K blocks.
             for (size_t i = 0; i < count; ++i) {
-                const size_t n = (first + i) / k_tiles * TileN;
+                const size_t n = (first + i) / k_tiles * buffers.tile_n;
                 const bool first_k = (first + i) % k_tiles == 0;
-                const size_t cols = std::min(TileN, size_t(N) - n);
-                const auto* output = outputs + i * TileM * TileN;
+                const size_t cols = std::min(buffers.tile_n, size_t(N) - n);
+                const auto* output = outputs + i * buffers.tile_m * buffers.tile_n;
                 for (size_t row = 0; row < rows; ++row) {
                     auto* dst = c + (m + row) * N + n;
                     for (size_t col = 0; col < cols; ++col)
-                        dst[col] = (first_k ? 0.0f : dst[col]) + output[row * TileN + col];
+                        dst[col] = (first_k ? 0.0f : dst[col]) + output[row * buffers.tile_n + col];
                 }
             }
         }
@@ -2075,21 +2075,28 @@ extern "C" int rk_npu_rk3562_moe_i8_packed(
 
 namespace rknpu2_matmul_open::rk3562 {
 namespace {
-constexpr size_t TileBytes = KvTile * KvTile * sizeof(uint16_t);
-size_t blocks(int count) { return (size_t(count) + KvTile - 1) / KvTile; }
+size_t blocks(size_t count, size_t tile) { return (count + tile - 1) / tile; }
 }  // namespace
 
 PackedKv::~PackedKv() {
     if (memory_.handle) rk_npu_mem_free(ctx_, &memory_);
 }
 
-int PackedKv::allocate(rk_npu_iommu_domain* domain, int heads, int capacity, int channels, bool key) {
+int PackedKv::allocate(rk_npu_iommu_domain* domain, int heads, int capacity, int channels, bool key, bool wide) {
     if (memory_.handle || !domain || !domain->ctx || heads <= 0 || capacity <= 0 || channels <= 0)
         return RK_NPU_ERR_PARAM;
-    const size_t tb = blocks(capacity), cb = blocks(channels);
-    if (uint64_t(heads) * tb > PTRDIFF_MAX / TileBytes / cb) return RK_NPU_ERR_PARAM;
+    key_ = key;
+    wide_ = wide;
+    // Wide QK packs more keys per tile and keeps the common head dimension
+    // in one reduction. Wide PV increases K along the token axis instead.
+    if (wide) {
+        tile_n_ = key ? 128 : std::min<size_t>(128, k_align_up(channels, KvTile));
+        tile_k_ = key ? std::min<size_t>(256, reduction_tile(channels, TilePrecision::FP16)) : 256;
+    }
+    const size_t tb = blocks(capacity, token_tile()), cb = blocks(channels, channel_tile());
+    if (uint64_t(heads) * tb > PTRDIFF_MAX / tile_bytes() / cb) return RK_NPU_ERR_PARAM;
 
-    const uint64_t bytes = uint64_t(heads) * tb * cb * TileBytes;
+    const uint64_t bytes = uint64_t(heads) * tb * cb * tile_bytes();
     const int result = rk_npu_mem_alloc(domain, bytes, RK_NPU_MEM_DATA_DEFAULT, &memory_);
     if (result != RK_NPU_OK) return result;
     ctx_ = domain->ctx;
@@ -2099,19 +2106,44 @@ int PackedKv::allocate(rk_npu_iommu_domain* domain, int heads, int capacity, int
     channels_ = channels;
     token_blocks_ = tb;
     channel_blocks_ = cb;
-    key_ = key;
     std::memset(memory_.vaddr, 0, bytes);
     return rk_npu_mem_sync(ctx_, &memory_, RK_NPU_SYNC_TO_DEVICE);
 }
 
-int PackedKv::copy_to(PackedKv& dst, int capacity, int tokens) const {
+int PackedKv::copy_to(PackedKv& dst, int capacity, int tokens, bool wide) const {
     if (tokens < 0 || tokens > capacity_ || tokens > capacity) return RK_NPU_ERR_PARAM;
-    int result = dst.allocate(domain_, heads_, capacity, channels_, key_);
+    int result = dst.allocate(domain_, heads_, capacity, channels_, key_, wide);
     if (result != RK_NPU_OK || !tokens) return result;
 
-    const size_t copied_bytes = blocks(tokens) * channel_blocks_ * TileBytes;
-    const size_t src_stride = token_blocks_ * channel_blocks_ * TileBytes;
-    const size_t dst_stride = dst.token_blocks_ * channel_blocks_ * TileBytes;
+    if (wide != wide_) {
+        // Promotion reads each valid row from the existing 32x32 tiles.
+        // Padding and any truncated rows are left zero in the new allocation.
+        std::vector<uint16_t> row(channels_);
+        const auto* data = static_cast<const uint8_t*>(memory_.vaddr);
+        for (int head = 0; head < heads_; ++head) {
+            for (int token = 0; token < tokens; ++token) {
+                for (size_t channel = 0; channel < size_t(channels_); channel += KvTile) {
+                    const size_t count = std::min(KvTile, size_t(channels_) - channel);
+                    const auto* tile = reinterpret_cast<const uint16_t*>(data + tile_offset(
+                        head, key_ ? token : channel, key_ ? channel : token));
+                    if (key_) {
+                        std::copy_n(tile + (token % KvTile) * KvTile, count, row.data() + channel);
+                    } else {
+                        for (size_t n = 0; n < count; ++n)
+                            row[channel + n] = tile[n * KvTile + token % KvTile];
+                    }
+                }
+                dst.write(head, token, 1, row.data());
+            }
+            result = dst.sync(head, 0, tokens);
+            if (result != RK_NPU_OK) return result;
+        }
+        return RK_NPU_OK;
+    }
+
+    const size_t copied_bytes = blocks(tokens, token_tile()) * channel_blocks_ * tile_bytes();
+    const size_t src_stride = token_blocks_ * channel_blocks_ * tile_bytes();
+    const size_t dst_stride = dst.token_blocks_ * channel_blocks_ * tile_bytes();
     auto* output = static_cast<uint8_t*>(dst.memory_.vaddr);
     const auto* input = static_cast<const uint8_t*>(memory_.vaddr);
     for (int head = 0; head < heads_; ++head) {
@@ -2133,12 +2165,15 @@ void PackedKv::swap(PackedKv& other) noexcept {
     swap(token_blocks_, other.token_blocks_);
     swap(channel_blocks_, other.channel_blocks_);
     swap(key_, other.key_);
+    swap(wide_, other.wide_);
+    swap(tile_n_, other.tile_n_);
+    swap(tile_k_, other.tile_k_);
 }
 
 size_t PackedKv::tile_offset(int head, size_t n, size_t k) const {
-    const size_t token_block = (key_ ? n : k) / KvTile;
-    const size_t channel_block = (key_ ? k : n) / KvTile;
-    return ((size_t(head) * token_blocks_ + token_block) * channel_blocks_ + channel_block) * TileBytes;
+    const size_t token_block = (key_ ? n : k) / token_tile();
+    const size_t channel_block = (key_ ? k : n) / channel_tile();
+    return ((size_t(head) * token_blocks_ + token_block) * channel_blocks_ + channel_block) * tile_bytes();
 }
 
 void PackedKv::write(int head, int start, int tokens, const uint16_t* rows) {
@@ -2146,26 +2181,31 @@ void PackedKv::write(int head, int start, int tokens, const uint16_t* rows) {
     for (int i = 0; i < tokens; ++i) {
         const size_t token = size_t(start) + i;
         const auto* row = rows + size_t(i) * channels_;
-        for (size_t channel = 0; channel < size_t(channels_); channel += KvTile) {
-            const size_t count = std::min(KvTile, size_t(channels_) - channel);
+        for (size_t channel = 0; channel < size_t(channels_); channel += channel_tile()) {
+            const size_t count = std::min(channel_tile(), size_t(channels_) - channel);
             auto* tile = reinterpret_cast<uint16_t*>(data + tile_offset(
                 head, key_ ? token : channel, key_ ? channel : token));
             if (key_) {
-                std::copy_n(row + channel, count, tile + (token % KvTile) * KvTile);
+                const size_t n = token % tile_n_;
+                auto* group = tile + n / 8 * 8 * tile_k_ + n % 8 * KvTile;
+                for (size_t k = 0; k < count; k += KvTile)
+                    std::copy_n(row + channel + k, std::min(KvTile, count - k), group + 8 * k);
             } else {
-                for (size_t j = 0; j < count; ++j)
-                    tile[j * KvTile + token % KvTile] = row[channel + j];
+                const size_t k = token % tile_k_;
+                auto* surface = tile + k / KvTile * 8 * KvTile + k % KvTile;
+                for (size_t n = 0; n < count; ++n)
+                    surface[n / 8 * 8 * tile_k_ + n % 8 * KvTile] = row[channel + n];
             }
         }
     }
 }
 
 int PackedKv::sync(int head, int start, int tokens) const {
-    const size_t first = size_t(start) / KvTile;
-    const size_t end = (size_t(start) + tokens + KvTile - 1) / KvTile;
-    const size_t offset = (size_t(head) * token_blocks_ + first) * channel_blocks_ * TileBytes;
+    const size_t first = size_t(start) / token_tile();
+    const size_t end = blocks(size_t(start) + tokens, token_tile());
+    const size_t offset = (size_t(head) * token_blocks_ + first) * channel_blocks_ * tile_bytes();
     rk_npu_mem view{};
-    const int result = rk_npu_mem_view(&memory_, offset, (end - first) * channel_blocks_ * TileBytes, &view);
+    const int result = rk_npu_mem_view(&memory_, offset, (end - first) * channel_blocks_ * tile_bytes(), &view);
     return result == RK_NPU_OK ? rk_npu_mem_sync(ctx_, &view, RK_NPU_SYNC_TO_DEVICE) : result;
 }
 
@@ -2231,14 +2271,23 @@ int PackedGemmWorkspace::run(rk_npu_iommu_domain* domain, int M, int N, int K,
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
     if (impl_ && impl_->domain != domain) return RK_NPU_ERR_DOMAIN;
-    if (!impl_) {
+    const size_t tile_n = b.tile_n(), tile_k = b.tile_k();
+    const bool wide = tile_n > KvTile || tile_k > KvTile;
+    const size_t tile_m = wide && M > 16 ? std::min<size_t>(128, k_align_up(M, 16)) : 16;
+    constexpr size_t dma_budget = 512 * 1024;
+    const size_t slots = std::min({ChainSlots, dma_budget / (tile_m * tile_k * sizeof(uint16_t)),
+                                  dma_budget / (tile_m * tile_n * sizeof(float))});
+    if (!impl_ || impl_->buffers.tile_m != tile_m ||
+        impl_->buffers.tile_n != tile_n || impl_->buffers.tile_k != tile_k) {
         std::unique_ptr<Impl> prepared(new (std::nothrow) Impl{domain, TileBuffers{domain->ctx}});
         if (!prepared) return RK_NPU_ERR_NOMEM;
-        const int error = prepare_tile(domain, prepared->buffers, TilePrecision::FP16, TileK, true);
+        const int error = prepare_tile(domain, prepared->buffers, TilePrecision::FP16, tile_k, true,
+                                       false, RK_NPU_FUSE_NONE, slots, false, false, tile_m, tile_n);
         if (error != RK_NPU_OK) return error;
+        delete impl_;
         impl_ = prepared.release();
     }
-    const int result = run_resident_gemm(impl_->buffers, M, N, K, a, b, head, c);
+    const int result = run_resident_gemm(impl_->buffers, M, N, K, a, b, head, c, slots);
     if (result != RK_NPU_OK) {
         delete impl_;
         impl_ = nullptr;

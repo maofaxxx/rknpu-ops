@@ -15,12 +15,15 @@ public:
     PackedKv(const PackedKv&) = delete;
     PackedKv& operator=(const PackedKv&) = delete;
 
-    int allocate(rk_npu_iommu_domain* domain, int heads, int capacity, int channels, bool key);
-    int copy_to(PackedKv& dst, int capacity, int tokens) const;
+    int allocate(rk_npu_iommu_domain* domain, int heads, int capacity, int channels, bool key, bool wide);
+    int copy_to(PackedKv& dst, int capacity, int tokens, bool wide) const;
+    bool wide() const { return wide_; }
     void swap(PackedKv& other) noexcept;
     void write(int head, int start, int tokens, const uint16_t* rows);
     int sync(int head, int start, int tokens) const;
     uint64_t dma_address(int head, size_t n, size_t k) const;
+    size_t tile_n() const { return tile_n_; }
+    size_t tile_k() const { return tile_k_; }
     bool matches(rk_npu_iommu_domain* domain, int head, int n, int k) const;
 
 private:
@@ -31,11 +34,16 @@ private:
     rk_npu_mem memory_{};
     int heads_ = 0, capacity_ = 0, channels_ = 0;
     size_t token_blocks_ = 0, channel_blocks_ = 0;
+    size_t tile_n_ = KvTile, tile_k_ = KvTile;
+    size_t token_tile() const { return key_ ? tile_n_ : tile_k_; }
+    size_t channel_tile() const { return key_ ? tile_k_ : tile_n_; }
+    size_t tile_bytes() const { return tile_n_ * tile_k_ * sizeof(uint16_t); }
     bool key_ = false;
+    bool wide_ = false;
 };
 
 // Mutable tile scratch, private to one serialized cache. Buffers are
-// allocated lazily and reused across heads and between QK and PV.
+// allocated lazily and reused across heads of one GEMM stage.
 class PackedGemmWorkspace {
 public:
     PackedGemmWorkspace() = default;

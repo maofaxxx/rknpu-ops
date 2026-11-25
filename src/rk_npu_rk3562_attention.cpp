@@ -50,7 +50,7 @@ inline float32x4_t exp4(float32x4_t x) {
 
 
 struct AttentionScratch {
-    PackedGemmWorkspace gemm;
+    PackedGemmWorkspace qk, pv;
     std::vector<uint16_t> probs;
     std::vector<float> scores;
 };
@@ -116,7 +116,7 @@ int attention(
 
         for (int h = 0; h < heads_per_group; ++h) {
             const size_t head = size_t(group * heads_per_group + h);
-            int rc = resident ? buffers.gemm.run(domain, queries, keys, dim,
+            int rc = resident ? buffers.qk.run(domain, queries, keys, dim,
                 q + head * head_q, *packed_key, first_head + group, scores.data()) :
                 rknpu2_matmul_open::rk3562::f16f16f32_transpose_b(
                     domain, queries, keys, dim, q + head * head_q, key, scores.data());
@@ -159,7 +159,7 @@ int attention(
                 for (int s = 0; s < keys; ++s)
                     probability[s] = rknpu2_matmul_open::bits::float_to_half(row[s] / total);
             }
-            rc = resident ? buffers.gemm.run(domain, queries, value_dim, keys,
+            rc = resident ? buffers.pv.run(domain, queries, value_dim, keys,
                 probs.data(), *packed_value, first_head + group, output + head * queries * value_dim) :
                 rk_npu_rk3562_f16f16f32(domain, queries, value_dim, keys, 1,
                                           probs.data(), value, output + head * queries * value_dim);
@@ -446,14 +446,19 @@ int cache_truncate(Cache* cache, int length) {
     return RK_NPU_OK;
 }
 
+constexpr int WideKvMinTokens = 128;
+
 template <typename Cache>
-int reserve_cache(Cache& cache, int needed, int preserved) {
-    if (needed <= cache.allocated) return RK_NPU_OK;
-    const int capacity = int(std::min<int64_t>(cache.capacity, std::max<int64_t>(needed, int64_t(cache.allocated) * 2)));
+int reserve_cache(Cache& cache, int needed, int preserved, bool updating = false) {
+    // Choose from the live length when writing tokens. Keep the format on truncate.
+    const bool wide = cache.key.wide() || (updating && needed >= WideKvMinTokens);
+    if (needed <= cache.allocated && wide == cache.key.wide()) return RK_NPU_OK;
+    const int capacity = needed <= cache.allocated ? cache.allocated :
+        int(std::min<int64_t>(cache.capacity, std::max<int64_t>(needed, int64_t(cache.allocated) * 2)));
     PackedKv key, value;
-    int result = cache.key.copy_to(key, capacity, preserved);
+    int result = cache.key.copy_to(key, capacity, preserved, wide);
     if (result != RK_NPU_OK) return result;
-    result = cache.value.copy_to(value, capacity, preserved);
+    result = cache.value.copy_to(value, capacity, preserved, wide);
     if (result != RK_NPU_OK) return result;
     cache.key.swap(key);
     cache.value.swap(value);
@@ -471,7 +476,7 @@ int update_attention_cache(rk_npu_rk3562_kv_cache* cache, bool append, int token
     if (tokens) {
         const size_t count = size_t(cache->heads) * tokens * cache->dim;
         if (!finite_half(k, count) || !finite_half(v, count)) return RK_NPU_ERR_PARAM;
-        int result = reserve_cache(*cache, start + tokens, start);
+        int result = reserve_cache(*cache, start + tokens, start, true);
         if (result != RK_NPU_OK) return result;
         result = update_packed_pair(cache->key, cache->value, cache->heads, start, tokens,
                                               cache->dim, cache->dim, k, v);
@@ -506,7 +511,7 @@ int update_mla_cache(rk_npu_rk3562_mla_cache* cache, bool append, int tokens,
             std::copy_n(latent + size_t(token) * MlaLatent, MlaLatent, row);
             std::copy_n(rope + size_t(token) * MlaRope, MlaRope, row + MlaLatent);
         }
-        result = reserve_cache(*cache, start + tokens, start);
+        result = reserve_cache(*cache, start + tokens, start, true);
         if (result != RK_NPU_OK) return result;
         result = update_packed_pair(cache->key, cache->value, 1, start, tokens,
                                     MlaAbsorbed, MlaLatent, k.data(), latent);
@@ -522,7 +527,7 @@ int update_mla_cache(rk_npu_rk3562_mla_cache* cache, bool append, int tokens,
                 k.data() + h * key_head, v.data() + h * value_head);
             if (rc != RK_NPU_OK) return rc;
         }
-        result = reserve_cache(*cache, start + tokens, start);
+        result = reserve_cache(*cache, start + tokens, start, true);
         if (result != RK_NPU_OK) return result;
         result = update_packed_pair(cache->key, cache->value, MlaHeads, start, tokens,
                                     MlaQK, MlaContent, k.data(), v.data());
@@ -539,8 +544,8 @@ extern "C" rk_npu_rk3562_kv_cache* rk_npu_rk3562_kv_cache_create(
     rk_npu_iommu_domain* domain, int capacity, int kv_heads, int dim) try {
     if (!domain || domain->id != 0 || !cache_size(kv_heads, capacity, dim)) return nullptr;
     auto cache = std::make_unique<rk_npu_rk3562_kv_cache>(domain, capacity, kv_heads, dim);
-    if (cache->key.allocate(domain, kv_heads, cache->allocated, dim, true) != RK_NPU_OK ||
-        cache->value.allocate(domain, kv_heads, cache->allocated, dim, false) != RK_NPU_OK)
+    if (cache->key.allocate(domain, kv_heads, cache->allocated, dim, true, false) != RK_NPU_OK ||
+        cache->value.allocate(domain, kv_heads, cache->allocated, dim, false, false) != RK_NPU_OK)
         return nullptr;
     return cache.release();
 } catch (const std::bad_alloc&) {
@@ -607,8 +612,8 @@ extern "C" rk_npu_rk3562_mla_cache* rk_npu_rk3562_mla_cache_create(
         return nullptr;
     auto cache = std::make_unique<rk_npu_rk3562_mla_cache>(domain, capacity, absorbed != 0, kv_b);
     const int heads = absorbed ? 1 : MlaHeads;
-    if (cache->key.allocate(domain, heads, cache->allocated, absorbed ? MlaAbsorbed : MlaQK, true) != RK_NPU_OK ||
-        cache->value.allocate(domain, heads, cache->allocated, absorbed ? MlaLatent : MlaContent, false) != RK_NPU_OK)
+    if (cache->key.allocate(domain, heads, cache->allocated, absorbed ? MlaAbsorbed : MlaQK, true, false) != RK_NPU_OK ||
+        cache->value.allocate(domain, heads, cache->allocated, absorbed ? MlaLatent : MlaContent, false, false) != RK_NPU_OK)
         return nullptr;
     return cache.release();
 } catch (const std::bad_alloc&) {
