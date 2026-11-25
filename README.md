@@ -225,6 +225,15 @@ C copy and the cache sync: 512x4096x1024 drops from about 21 ms to 15.6 ms
 against 13.4 ms for `rknn_matmul_run`, and 2688x768x256 from 10.3 ms to
 7.7 ms against 5.2 ms.
 
+`gemm_plan_run_device_a` takes A as a caller-owned row-major FP16 buffer
+already in NPU memory (padded to `gemm_plan_output_rows()`), so both A and C
+stay device-side. This is the pure submit path for chaining GEMMs; on the
+board 2688x768x256 is 6.1 ms against 6.4 ms for `rknn_matmul_run`,
+512x4096x1024 is 14.3 ms against 13.4 ms, and 1024x1024x1024 is 7.1-8.6 ms
+against 7.0 ms. After the first two M chunks the wide chain emits the same
+13-register address/geometry patch tasks as the vendor matmul instead of
+reloading the full 112-register setup.
+
 Attention and MLA offer stateless calls and FP16 KV caches in NPU-visible DDR
 GEM buffers. Caches grow as needed up to the caller-provided capacity. QK/PV tasks read the packed cache directly
 and submit up to 16 FP16 GEMM tiles in one NPU command chain. Split-K partial

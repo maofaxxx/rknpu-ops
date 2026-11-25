@@ -270,6 +270,12 @@ int rk_npu_rk3562_gemm_plan_run(rk_npu_rk3562_gemm_plan* plan, int M,
                                 const uint16_t* a, float* c);
 int rk_npu_rk3562_gemm_plan_run_device(rk_npu_rk3562_gemm_plan* plan, int M,
                                        const uint16_t* a);
+/* Device-A variant: A is a caller-owned row-major FP16 buffer already in NPU
+ * memory, padded to plan_output_rows() rows.  Both A and C stay device-side;
+ * this is the pure submit path for chaining GEMMs.  The caller owns cache
+ * synchronization of A and of the output buffer. */
+int rk_npu_rk3562_gemm_plan_run_device_a(rk_npu_rk3562_gemm_plan* plan, int M,
+                                         const rk_npu_mem* a);
 void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan);
 
 /* Three B execution modes for the same plan.  run_host() packs B into the

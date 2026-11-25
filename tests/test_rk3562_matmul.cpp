@@ -93,6 +93,21 @@ bool gemm_plan_edges(rk_npu_iommu_domain* domain, const char* device) {
             return false;
     }
 
+    {
+        // Three 384-row chunks: two full tasks plus one 13-register patch.
+        rk_npu_rk3562_gemm_config patch{};
+        patch.M = 1024; patch.N = 768; patch.K = 256;
+        patch.core_mask = 1; patch.dynamic_b = 0;
+        auto patch_plan = make_plan(domain, patch);
+        std::vector<uint16_t> pa(1024 * 256, float_to_half(0.5f));
+        std::vector<uint16_t> pb(256 * 768, float_to_half(0.25f));
+        std::vector<float> pc(1024 * 768);
+        if (!patch_plan || rk_npu_rk3562_gemm_plan_pack_b(patch_plan.get(), pb.data()) ||
+            rk_npu_rk3562_gemm_plan_run(patch_plan.get(), 1024, pa.data(), pc.data()) ||
+            !std::all_of(pc.begin(), pc.end(), [](float x) { return x == 32.0f; }))
+            return false;
+    }
+
     const rk_npu_rk3562_packed_b_config packed_cfg{N, K, cfg.tile_m, cfg.tile_n, cfg.k_tile, 0};
     auto make_weights = [&packed_cfg](rk_npu_iommu_domain* owner) {
         return std::unique_ptr<rk_npu_rk3562_packed_b, decltype(&rk_npu_rk3562_packed_b_free)>(

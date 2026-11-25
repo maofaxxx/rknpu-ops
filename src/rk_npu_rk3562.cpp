@@ -49,8 +49,12 @@ struct TileBuffers {
     rk_npu_mem a{}, b{}, c{}, commands{}, task{};
     size_t a_stride = 0, b_stride = 0;
     size_t weight_word = 0;
+    size_t input_word = 0;
     size_t command_stride = 0;
     size_t body_words = 0;
+    size_t full_tasks = 0;   /* leading full-body tasks; 0 = all full */
+    size_t patch_words = 0;  /* patch body length when full_tasks != 0 */
+    uint32_t enable = 0xd;   /* T_PC operation-enable mask */
     size_t tile_m = TileM, tile_n = TileN, tile_k = 0;
     size_t c_stride = TileOutputBytes;
     bool gelu = false;
@@ -63,7 +67,9 @@ struct TileBuffers {
             if (buffer->handle) rk_npu_mem_free(ctx, buffer);
             *buffer = rk_npu_mem{};
         }
-        a_stride = b_stride = weight_word = command_stride = body_words = 0;
+        a_stride = b_stride = weight_word = input_word = command_stride = body_words = 0;
+        full_tasks = patch_words = 0;
+        enable = 0xd;
         c_stride = TileOutputBytes;
         tile_m = TileM;
         tile_n = TileN;
@@ -333,6 +339,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x2001, 0x507c, 0),
     };
     const uint32_t enable = standalone_add ? 0x18 : rdma_active ? 0x1d : 0xd;
+    buffers.enable = enable;
     const uint64_t tail[] = {
         E(0x0401, 0x8028, 0x0000000c),
         E(0x0401, 0x802c, 0xffffffff),
@@ -370,6 +377,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
     const size_t input_word = word_index(standalone_add ? 0x5018 : InputAddressReg);
     const size_t output_word = word_index(OutputAddressReg);
     buffers.weight_word = word_index(WeightAddressReg);
+    buffers.input_word = input_word;
     auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
     auto* tasks = static_cast<rknpu_task*>(buffers.task.vaddr);
     const size_t prefix = gelu ? GeluLoadStride : 0;
@@ -522,19 +530,30 @@ int sync_prefix(rk_npu_ctx* ctx, const rk_npu_mem& memory, size_t bytes, rk_npu_
     return result == RK_NPU_OK ? rk_npu_mem_sync(ctx, &view, direction) : result;
 }
 
-int submit_chain(TileBuffers& buffers, size_t count, bool sync_output = true) {
+int submit_chain(TileBuffers& buffers, size_t count, bool sync_output = true,
+                 bool sync_input = true) {
     const size_t stride = buffers.command_stride;
     const size_t body_words = buffers.body_words;
     const size_t prefix = buffers.gelu ? GeluLoadStride : 0;
+    const size_t full = buffers.full_tasks ? std::min(buffers.full_tasks, count) : count;
+    const size_t patch_body = buffers.patch_words ? buffers.patch_words : body_words;
     auto* words = static_cast<uint64_t*>(buffers.commands.vaddr) + prefix;
+    auto* tasks = static_cast<rknpu_task*>(buffers.task.vaddr);
     for (size_t i = 0; i < count; ++i) {
-        auto* tail = words + i * stride + body_words;
+        const size_t body = i < full ? body_words : patch_body;
+        const size_t next_body = i + 1 < full ? body_words : patch_body;
+        auto* tail = words + i * stride + body;
         const bool has_next = i + 1 < count;
         const auto next = uint32_t(buffers.commands.dma_addr + (prefix + (i + 1) * stride) * sizeof(uint64_t));
         tail[0] = has_next ? E(T_PC_REG, R_PC_BASE_ADDRESS, next) : E(T_NOP, 0, 0);
-        tail[1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, has_next ? (body_words + 1) / 2 + 1 : 0);
+        tail[1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, has_next ? (next_body + 1) / 2 + 1 : 0);
+        tail[2] = E(T_VERSION, 0, 0);
+        tail[3] = E(T_PC, R_OPERATION_ENABLE, buffers.enable);
+        if (!buffers.gelu) tasks[i].regcfg_amount = uint32_t(body);
     }
-    int rc = sync_prefix(buffers.ctx, buffers.a, count * buffers.a_stride, RK_NPU_SYNC_TO_DEVICE);
+    int rc = sync_input ?
+        sync_prefix(buffers.ctx, buffers.a, count * buffers.a_stride, RK_NPU_SYNC_TO_DEVICE) :
+        RK_NPU_OK;
     if (rc != RK_NPU_OK) return rc;
     if (buffers.b_stride) {
         rc = sync_prefix(buffers.ctx, buffers.b, count * buffers.b_stride, RK_NPU_SYNC_TO_DEVICE);
@@ -628,9 +647,10 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
              const BSource* resident_b = nullptr, size_t k_tile_override = 0, size_t tile_m = TileM, size_t tile_n = TileN,
              bool transpose_a = false, int lda = 0, int ldb = 0, int ldc = 0,
              size_t a_batch_stride = 0, size_t b_batch_stride = 0, size_t c_batch_stride = 0,
-             bool b_broadcast = false, bool copy_output = true) {
-    if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 || !a ||
-        (!b && !resident_b) || (!c && copy_output))
+             bool b_broadcast = false, bool copy_output = true,
+             const rk_npu_mem* device_a = nullptr) {
+    if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 ||
+        (!a && !device_a) || (!b && !resident_b) || (!c && copy_output))
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
     if (uint64_t(M) * K > PTRDIFF_MAX / sizeof(*a) / batches ||
@@ -675,6 +695,14 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
     const size_t k_tiles = (size_t(K) + tile_k - 1) / tile_k;
     const size_t n_tiles = (size_t(N) + tile_n - 1) / tile_n;
     const size_t m_tiles = (size_t(M) + tile_m - 1) / tile_m;
+    if (device_a) {
+        const size_t need = m_tiles * tile_m * size_t(K) * sizeof(Input);
+        if (!wide || device_a->iommu_domain_id != domain->id ||
+            device_a->dma_addr % 64 != 0 || device_a->size < need ||
+            device_a->dma_addr > UINT32_MAX ||
+            device_a->size - 1 > UINT32_MAX - device_a->dma_addr)
+            return RK_NPU_ERR_PARAM;
+    }
     const size_t per_matrix = m_tiles * n_tiles;
     TileBuffers local{domain->ctx};
     auto& buffers = scratch ? *scratch : local;
@@ -719,7 +747,9 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
          * conservative sync. */
         const bool sync_c = copy_output &&
                             (!wide || std::getenv("RK_NPU_GEMM_C_SYNC") != nullptr);
-        const int rc = submit_chain(buffers, count, sync_c);
+        buffers.full_tasks = (wide && count > 2) ? 2 : 0;
+        buffers.patch_words = (wide && count > 2) ? 13 : 0;
+        const int rc = submit_chain(buffers, count, sync_c, device_a == nullptr);
         if (rc != RK_NPU_OK) return rc;
         if (!copy_output) {
             count = 0;
@@ -770,7 +800,8 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
 
     bool b_packed = false;
     for (size_t batch = 0; batch < size_t(batches); ++batch) {
-        const auto* batch_a = a + batch * a_bstride;
+        const auto* batch_a = device_a ? nullptr :
+                              (a ? a + batch * a_bstride : nullptr);
         const auto* batch_b = b ? (b_broadcast ? b : b + batch * b_bstride) : nullptr;
         for (size_t m = 0; m < size_t(M); m += tile_m) {
             const size_t rows = std::min(tile_m, size_t(M) - m);
@@ -797,8 +828,15 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         std::copy_n(gelu_bias + n, cols, channel_bias);
                         std::fill(channel_bias + cols, channel_bias + tile_n, 0.0f);
                     }
-                    if (rows != tile_m || reduction != tile_k) std::fill_n(packed_a, tile_m * tile_k, Input{});
-                    if (transpose_a) {
+                    if (!device_a && (rows != tile_m || reduction != tile_k))
+                        std::fill_n(packed_a, tile_m * tile_k, Input{});
+                    if (device_a) {
+                        auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+                        const uint64_t a_dma = device_a->dma_addr +
+                                               size_t(m) * size_t(K) * sizeof(Input);
+                        words[count * buffers.command_stride + buffers.input_word] =
+                            E(0x0201, InputAddressReg, uint32_t(a_dma));
+                    } else if (transpose_a) {
                         for (size_t row = 0; row < rows; ++row)
                             for (size_t z = 0; z < reduction; ++z)
                                 packed_a[row * tile_k + z] = batch_a[(k + z) * a_ld + m + row];
@@ -847,6 +885,36 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         words[count * buffers.command_stride + buffers.weight_word] =
                             E(0x0201, WeightAddressReg,
                               uint32_t(buffers.b.dma_addr + count * buffers.b_stride));
+                    }
+                    if (wide && count >= 2) {
+                        /* The vendor chain reuses the CNA/DPU setup from the
+                         * second full task and patches only addresses and the
+                         * output cube for the remaining M chunks. */
+                        auto* slot = static_cast<uint64_t*>(buffers.commands.vaddr) +
+                                     count * buffers.command_stride;
+                        const uint64_t b_dma = resident_b ? resident_b->dma(0, 0)
+                                                          : buffers.b.dma_addr;
+                        const uint64_t a_dma = device_a
+                            ? device_a->dma_addr + size_t(m) * size_t(K) * sizeof(Input)
+                            : buffers.a.dma_addr + count * buffers.a_stride;
+                        const uint64_t c_dma = buffers.c.dma_addr + count * buffers.c_stride;
+                        const uint64_t patch[] = {
+                            E(0x0201, 0x1004, 0x0000000e),
+                            E(0x0801, 0x3004, 0x0000000e),
+                            E(0x0201, 0x1038, 0x00000008),
+                            E(0x1001, 0x4004, 0x0000000e),
+                            E(0x0201, 0x1078, 0x00010000 | uint32_t(tile_m)),
+                            E(0x0201, 0x107c, uint32_t(tile_k)),
+                            E(0x0201, InputAddressReg, uint32_t(a_dma)),
+                            E(0x0201, WeightAddressReg, uint32_t(b_dma)),
+                            E(0x1001, OutputAddressReg, uint32_t(c_dma)),
+                            E(0x1001, 0x4030, (uint32_t(tile_n - 1) << 16) | 1),
+                            E(0x1001, 0x4034, uint32_t(tile_m - 1) << 16),
+                            E(0x0401, 0x8028, 0x0000000c),
+                            E(0x0401, 0x802c, 0xffffffff),
+                        };
+                        static_assert(std::size(patch) == 13);
+                        std::copy_n(patch, 13, slot);
                     }
                     queued[count++] = {batch, m, n, k};
                     if (count == slots) {
@@ -1311,13 +1379,13 @@ int run_plan_gemm(PlanImpl* p, int M, int batches, const uint16_t* a, const uint
                   float* c, bool transpose_b, int ldb, bool b_broadcast,
                   size_t b_batch_stride, const BSource* resident_b,
                   const rk_npu_rk3562_gemm_layout* layout, Epilogue epi,
-                  bool copy_output = true) {
+                  bool copy_output = true, const rk_npu_mem* device_a = nullptr) {
     return run_gemm<uint16_t, float>(p->domain, M, p->N, p->K, batches, a, b, c, epi,
         TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr, &p->buffers,
         transpose_b, nullptr, resident_b, p->tile_k, p->tile_m, p->tile_n,
         layout->transpose_a != 0, layout->lda, ldb, layout->ldc,
         layout->a_batch_stride, b_batch_stride, layout->c_batch_stride, b_broadcast,
-        copy_output);
+        copy_output, device_a);
 }
 
 extern "C" int rk_npu_rk3562_gemm_run_host_ex(
@@ -1500,6 +1568,27 @@ extern "C" int rk_npu_rk3562_gemm_plan_run_device(
     auto* p = static_cast<PlanImpl*>(plan->impl);
     if (!p->owned_b) return RK_NPU_ERR_PARAM;
     return rk_npu_rk3562_gemm_run_packed_device(plan, M, a, p->owned_b);
+}
+
+extern "C" int rk_npu_rk3562_gemm_plan_run_device_a(
+    rk_npu_rk3562_gemm_plan* plan, int M, const rk_npu_mem* a) {
+    if (!plan || !plan->impl || !a) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    if (!p->owned_b || !p->buffers.wide) return RK_NPU_ERR_PARAM;
+    if (a->iommu_domain_id != p->domain->id) return RK_NPU_ERR_DOMAIN;
+    if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
+    const auto* pb = static_cast<const PackedBImpl*>(p->owned_b->impl);
+    if (!pb->uploaded || pb->N != p->N || pb->K != p->K ||
+        pb->tile_k != p->tile_k || pb->tile_n != p->tile_n ||
+        pb->segments.empty() || pb->tiles_per_segment == 0 || pb->tile_bytes == 0)
+        return RK_NPU_ERR_PARAM;
+    BSource src{pb->segments.data(), pb->segments.size(), pb->tiles_per_segment,
+                pb->tile_bytes, pb->k_tiles};
+    const rk_npu_rk3562_gemm_layout layout{1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    return run_plan_gemm(p, M, 1, nullptr,
+                         reinterpret_cast<const uint16_t*>(pb->segments[0].vaddr),
+                         nullptr, false, 0, false, 0, &src, &layout,
+                         [](float value, size_t, size_t) { return value; }, false, a);
 }
 
 extern "C" void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan) {
