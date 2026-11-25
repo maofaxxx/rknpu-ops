@@ -90,8 +90,7 @@ bool gemm_to_device_mul(rk_npu_ctx* ctx, rk_npu_iommu_domain* domain, int m, int
                 for (int k = 0; k < K; ++k)
                     sum += half_to_float(a[size_t(row) * K + k]) * half_to_float(b[size_t(k) * n + col]);
                 const auto expected = float_to_half(2.f * half_to_float(float_to_half(sum)));
-                const size_t index = (size_t(row / info.tile_m) * n + (col / 8) * 8) * info.tile_m +
-                                     size_t(row % info.tile_m) * 8 + col % 8;
+                const size_t index = size_t(row) * n + col;
                 if (actual[index] != expected &&
                     ((actual[index] | expected) & 0x7fff)) return false;
             }
@@ -102,6 +101,53 @@ bool gemm_to_device_mul(rk_npu_ctx* ctx, rk_npu_iommu_domain* domain, int m, int
     for (auto* mem : {&result, &scale})
         if (mem->handle) rk_npu_mem_free(ctx, mem);
     rk_npu_rk3562_gemm_plan_free(plan);
+    return ok;
+}
+
+bool gemm_chain(rk_npu_ctx* ctx, rk_npu_iommu_domain* domain) {
+    constexpr int M = 128, K = 768, N1 = 768, N2 = 256;
+    auto* first = rk_npu_rk3562_gemm_plan_create_f16_device(domain, M, N1, K);
+    auto* second = rk_npu_rk3562_gemm_plan_create_f16_device(domain, M, N2, K);
+    if (!first || !second) {
+        if (first) rk_npu_rk3562_gemm_plan_free(first);
+        if (second) rk_npu_rk3562_gemm_plan_free(second);
+        return false;
+    }
+    std::vector<uint16_t> a(size_t(M) * K), b1(size_t(K) * N1), b2(size_t(K) * N2);
+    for (size_t i = 0; i < a.size(); ++i)
+        a[i] = float_to_half(float(int((i * 13 + i / 17) % 29) - 14) / 16);
+    for (size_t i = 0; i < b1.size(); ++i)
+        b1[i] = float_to_half(float(int((i * 17 + i / 19) % 31) - 15) / 16);
+    for (size_t i = 0; i < b2.size(); ++i)
+        b2[i] = float_to_half(float(int((i * 11 + i / 23) % 27) - 13) / 16);
+    bool ok = rk_npu_rk3562_gemm_plan_pack_b(first, b1.data()) == 0 &&
+              rk_npu_rk3562_gemm_plan_pack_b(second, b2.data()) == 0 &&
+              rk_npu_rk3562_gemm_plan_run_device(first, M, a.data()) == 0;
+    const rk_npu_mem* c1 = rk_npu_rk3562_gemm_plan_output_mem(first);
+    ok = ok && c1 && c1->size >= size_t(M) * N1 * sizeof(uint16_t);
+    if (ok) rk_npu_mem_sync(ctx, const_cast<rk_npu_mem*>(c1), RK_NPU_SYNC_FROM_DEVICE);
+    // The first GEMM writes row-major FP16 C; feed it straight in as A.
+    ok = ok && rk_npu_rk3562_gemm_plan_run_device_a(second, M, c1) == 0;
+    const rk_npu_mem* c2 = rk_npu_rk3562_gemm_plan_output_mem(second);
+    ok = ok && c2 && c2->size >= size_t(M) * N2 * sizeof(uint16_t);
+    if (ok) rk_npu_mem_sync(ctx, const_cast<rk_npu_mem*>(c2), RK_NPU_SYNC_FROM_DEVICE);
+    if (ok) {
+        const auto* h1 = static_cast<const uint16_t*>(c1->vaddr);
+        const auto* h2 = static_cast<const uint16_t*>(c2->vaddr);
+        for (int i = 0; i < 128; ++i) {
+            const int row = (i * 37) % M, col = (i * 53) % N2;
+            double sum = 0;
+            for (int k = 0; k < K; ++k)
+                sum += double(half_to_float(h1[size_t(row) * N1 + k])) *
+                       half_to_float(b2[size_t(k) * N2 + col]);
+            if (h2[size_t(row) * N2 + col] != float_to_half(float(sum))) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    rk_npu_rk3562_gemm_plan_free(first);
+    rk_npu_rk3562_gemm_plan_free(second);
     return ok;
 }
 
@@ -116,6 +162,7 @@ int main() {
     check(gemm_to_device_mul(ctx, domain, 17, 256), "wide GEMM FP16 -> DPU MUL, padded rows");
     check(gemm_to_device_mul(ctx, domain, 1024, 256), "wide GEMM FP16 -> DPU MUL, multiple row tiles");
     check(gemm_to_device_mul(ctx, domain, 128, 768), "wide GEMM FP16 -> DPU MUL, N=768");
+    check(gemm_chain(ctx, domain), "wide GEMM FP16 -> GEMM FP16 device chain");
 
     constexpr int Rows = 6, Cols = 35;
     std::vector<uint16_t> a(size_t(Rows) * Cols), b(a.size()), c(a.size());

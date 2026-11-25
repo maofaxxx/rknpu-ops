@@ -234,6 +234,16 @@ against 7.0 ms. After the first two M chunks the wide chain emits the same
 13-register address/geometry patch tasks as the vendor matmul instead of
 reloading the full 112-register setup.
 
+`gemm_plan_create_f16_device()` writes row-major FP16 C directly from the
+DPU (M rows by N columns, chunks contiguous, padded rows reported by
+`gemm_plan_output_rows()`). The buffer can be passed to
+`elementwise_f16_device()` or straight to another plan's
+`gemm_plan_run_device_a()` as A, with no CPU conversion or layout pass.
+On the board 1024x1024x1024 is 5.8-6.2 ms against 6.2 ms for the vendor's
+FP16 output, 512x4096x1024 is 12.7 ms against 12.4 ms, and 2688x768x256 is
+3.8 ms against 4.6 ms. FP16 output rounds once at the DPU; measured relRMS
+is about 2e-4 against the FP32 reference.
+
 Attention and MLA offer stateless calls and FP16 KV caches in NPU-visible DDR
 GEM buffers. Caches grow as needed up to the caller-provided capacity. QK/PV tasks read the packed cache directly
 and submit up to 16 FP16 GEMM tiles in one NPU command chain. Split-K partial

@@ -264,10 +264,9 @@ rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
     rk_npu_iommu_domain* domain, const rk_npu_rk3562_gemm_config* config);
 /* Opt-in full-N/full-K plan with native FP16 device output and packed B.
  * N >= 256 and aligned to 8, K aligned to 32. Use the device-output run
- * functions. For each tile_m-row chunk C uses [N/8, tile_m, 8] FP16 layout.
- * Chunks are contiguous. For a run of M rows, only ceil(M/tile_m) chunks
- * are written and padded rows in the last chunk are outside the result.
- * Existing plan constructors use the FP32 output format. */
+ * functions. C is row-major FP16 (M, N); chunks are contiguous and
+ * plan_output_rows() covers the padded row count. Existing plan
+ * constructors use the FP32 output format. */
 rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device(
     rk_npu_iommu_domain* domain, int M, int N, int K);
 int rk_npu_rk3562_gemm_plan_info(const rk_npu_rk3562_gemm_plan* plan,

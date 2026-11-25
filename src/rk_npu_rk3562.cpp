@@ -259,10 +259,10 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x1001, 0x4010, half_output ? 0x40000002 : tf32 ? 0xb4000005 : floating ? 0xa0000000 | mode : 0x80000000),
         E(0x1001, 0x4014, 0x00000000),
         E(0x1001, OutputAddressReg, uint32_t(buffers.c.dma_addr)),
-        E(0x1001, 0x401c, half_output ? uint32_t(tile_m) : 1),
+        E(0x1001, 0x401c, 1),
         E(0x1001, 0x4020, 0x00000000),
         E(0x1001, 0x4024, uint32_t(tile_m-1)),
-        E(0x1001, 0x4028, half_output ? 0 : uint32_t(tile_n/4 - 1)),
+        E(0x1001, 0x4028, half_output ? uint32_t(tile_n/8 - 1) : uint32_t(tile_n/4 - 1)),
         E(0x1001, 0x402c, uint32_t(tile_n-1)),
         E(0x1001, 0x4030, floating ? (uint32_t(tile_n-1) << 16) | 1 : (uint32_t(tile_n-1) << 16) | 3),
         E(0x1001, 0x4034, uint32_t(tile_m-1) << 16),
@@ -298,9 +298,9 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x1001, 0x40ac, 0x00000000),
         E(0x1001, 0x40b0, half_output ? 0x00010001 : 1),
         E(0x1001, 0x40b4, 0x00000000),
-        E(0x1001, 0x40b8, half_output ? uint32_t(tile_m) : floating ? 2 : 4),
+        E(0x1001, 0x40b8, half_output ? 1 : floating ? 2 : 4),
         E(0x1001, 0x40bc, 0x00000000),
-        E(0x1001, 0x40c0, standalone_add ? 2 : half_output ? 0x00040102 : 0x04440102),
+        E(0x1001, 0x40c0, standalone_add ? 2 : 0x04440102),
         E(0x1001, 0x40c8, 0x00000000),
         E(0x1001, 0x40cc, 0x00000000),
         E(0x1001, 0x4100, 0x00000000),
@@ -781,7 +781,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                 }
                 for (size_t col = 0; col < cols; ++col) {
                     if constexpr (HalfOutput) {
-                        c[offset + col] = output[half_surface_offset(row, col, tile_m)];
+                        c[offset + col] = output[row * tile_n + col];
                     } else {
                         if (k_tiles == 1) {
                             c[offset + col] = epilogue(output[row * tile_n + col], offset + col, n + col);
