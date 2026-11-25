@@ -7,12 +7,89 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace {
 
 using rknpu2_matmul_open::bits::float_to_half;
 using rknpu2_matmul_open::bits::half_to_float;
+
+bool gemm_plan_edges(rk_npu_iommu_domain* domain, const char* device) {
+    auto make_plan = [](rk_npu_iommu_domain* owner, const rk_npu_rk3562_gemm_config& cfg) {
+        return std::unique_ptr<rk_npu_rk3562_gemm_plan, decltype(&rk_npu_rk3562_gemm_plan_free)>(
+            rk_npu_rk3562_gemm_plan_create_ex(owner, &cfg), rk_npu_rk3562_gemm_plan_free);
+    };
+    constexpr int M = 3, N = 65, K = 257;
+    rk_npu_rk3562_gemm_config cfg{};
+    cfg.M = M;
+    cfg.N = N;
+    cfg.K = K;
+    cfg.tile_m = 240;
+    cfg.tile_n = 128;
+    auto aligned_plan = make_plan(domain, cfg);
+    rk_npu_rk3562_gemm_info info{};
+    if (!aligned_plan || rk_npu_rk3562_gemm_plan_info(aligned_plan.get(), &info) ||
+        info.tile_k != 256 || info.k_tiles != 2)
+        return false;
+
+    cfg.tile_m = 128;
+    cfg.tile_n = 256;
+    cfg.k_tile = 128;
+    auto plan = make_plan(domain, cfg);
+    std::vector<uint16_t> a(M * K, float_to_half(0.5f)), b(K * N, float_to_half(0.25f));
+    std::vector<float> out(M * N);
+    const float expected = K * 0.125f;
+    if (!plan || rk_npu_rk3562_gemm_plan_pack_b(plan.get(), b.data()) ||
+        rk_npu_rk3562_gemm_plan_run(plan.get(), M, a.data(), out.data()) ||
+        !std::all_of(out.begin(), out.end(), [expected](float x) { return x == expected; }))
+        return false;
+
+    const rk_npu_rk3562_packed_b_config packed_cfg{N, K, cfg.tile_m, cfg.tile_n, cfg.k_tile, 0};
+    auto make_weights = [&packed_cfg](rk_npu_iommu_domain* owner) {
+        return std::unique_ptr<rk_npu_rk3562_packed_b, decltype(&rk_npu_rk3562_packed_b_free)>(
+            rk_npu_rk3562_packed_b_create_config(owner, &packed_cfg), rk_npu_rk3562_packed_b_free);
+    };
+    auto packed = make_weights(domain);
+    if (!packed || rk_npu_rk3562_packed_b_upload(packed.get(), b.data())) return false;
+    const auto* mem = rk_npu_rk3562_packed_b_mem(packed.get());
+    if (!mem || rk_npu_rk3562_gemm_run_device_b(plan.get(), M, a.data(), mem, out.data()) ||
+        !std::all_of(out.begin(), out.end(), [expected](float x) { return x == expected; }))
+        return false;
+    const auto check = [&](const rk_npu_mem& candidate, int expected_status) {
+        return rk_npu_rk3562_gemm_run_device_b(plan.get(), M, a.data(), &candidate, out.data()) ==
+               expected_status;
+    };
+    auto invalid = *mem;
+    invalid.ctx_id ^= 1;
+    if (!check(invalid, RK_NPU_ERR_PARAM)) return false;
+    invalid = *mem;
+    invalid.iommu_domain_id ^= 1;
+    if (!check(invalid, RK_NPU_ERR_DOMAIN)) return false;
+    invalid = *mem;
+    ++invalid.dma_addr;
+    if (!check(invalid, RK_NPU_ERR_PARAM)) return false;
+    invalid.dma_addr = UINT64_C(0xfffffff0);
+    if (!check(invalid, RK_NPU_ERR_PARAM)) return false;
+    invalid.dma_addr = UINT64_C(0x100000000);
+    if (!check(invalid, RK_NPU_ERR_PARAM)) return false;
+    invalid = *mem;
+    invalid.size = 16;
+    if (!check(invalid, RK_NPU_ERR_PARAM)) return false;
+
+    std::unique_ptr<rk_npu_ctx, decltype(&rk_npu_close)> other_ctx(rk_npu_open(device), rk_npu_close);
+    if (!other_ctx) return false;
+    std::unique_ptr<rk_npu_iommu_domain, decltype(&rk_npu_iommu_domain_free)> other_domain(
+        rk_npu_iommu_domain_create(other_ctx.get(), 0), rk_npu_iommu_domain_free);
+    if (!other_domain) return false;
+    auto foreign = make_weights(other_domain.get());
+    if (!foreign || rk_npu_rk3562_packed_b_upload(foreign.get(), b.data()) ||
+        rk_npu_rk3562_gemm_run_packed(plan.get(), M, a.data(), foreign.get(), out.data()) != RK_NPU_ERR_PARAM)
+        return false;
+
+    std::puts("GEMM plan custom packed B, automatic K alignment and DMA validation PASS");
+    return true;
+}
 
 bool fp16_cases(rk_npu_iommu_domain* domain, int M, int K, int N, int batches) {
     std::vector<uint16_t> a(size_t(batches) * M * K), b(size_t(batches) * K * N);
@@ -511,7 +588,8 @@ int main(int argc, char** argv) {
         rk_npu_close(ctx);
         return 2;
     }
-    bool ok = true;
+    bool ok = gemm_plan_edges(domain, argc > 1 ? argv[1] : nullptr);
+    if (!ok) std::fputs("GEMM plan edge tests failed\n", stderr);
     ok = fp16_cases(domain, 1, 1, 1, 1) && ok;
     ok = fp16_cases(domain, 4, 32, 32, 1) && ok;
     ok = fp16_cases(domain, 17, 31, 40, 2) && ok;
