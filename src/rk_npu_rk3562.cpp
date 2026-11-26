@@ -749,9 +749,11 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
         rows = std::max<size_t>(16, rows / 16 * 16);
         tile_m = rows;
     }
-    const bool wide = want_wide ||
+    // The wide chain shares one packed B across all tasks.
+    const bool per_batch_device_b = device_a && batches > 1 && !b_broadcast && !resident_b;
+    const bool wide = !per_batch_device_b && (want_wide ||
                       (scratch ? scratch->wide
-                               : (tile_n == size_t(N) && tile_n >= 256));
+                               : (tile_n == size_t(N) && tile_n >= 256)));
     const size_t element_size = k_element_size(precision);
     const size_t tile_k_cap = k_tile_cap_for(tile_m, tile_n, precision);
     size_t tile_k = wide ? size_t(K) :
@@ -765,8 +767,10 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
     const size_t m_tiles = (size_t(M) + tile_m - 1) / tile_m;
     if (device_a) {
         const size_t need = m_tiles * tile_m * size_t(K) * sizeof(Input);
-        if (!wide || device_a->iommu_domain_id != domain->id ||
-            device_a->dma_addr % 64 != 0 || device_a->size < need ||
+        const size_t batch_need = size_t(batches - 1) * a_bstride * sizeof(Input) + need;
+        if (k_tiles != 1 || size_t(M) % tile_m || tile_k != size_t(K) ||
+            device_a->iommu_domain_id != domain->id ||
+            device_a->dma_addr % 64 != 0 || device_a->size < batch_need ||
             device_a->dma_addr > UINT32_MAX ||
             device_a->size - 1 > UINT32_MAX - device_a->dma_addr)
             return RK_NPU_ERR_PARAM;
@@ -901,14 +905,15 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                     if (device_a) {
                         auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
                         const uint64_t a_dma = device_a->dma_addr +
-                                               size_t(m) * size_t(K) * sizeof(Input);
+                                               (size_t(batch) * a_bstride +
+                                                size_t(m) * size_t(K)) * sizeof(Input);
                         words[count * buffers.command_stride + buffers.input_word] =
                             E(0x0201, InputAddressReg, uint32_t(a_dma));
                     } else if (transpose_a) {
                         for (size_t row = 0; row < rows; ++row)
                             for (size_t z = 0; z < reduction; ++z)
                                 packed_a[row * tile_k + z] = batch_a[(k + z) * a_ld + m + row];
-                    } else if (wide && a_ld == int(K) && reduction == tile_k) {
+                    } else if (a_ld == int(K) && reduction == tile_k) {
                         std::memcpy(packed_a, batch_a + size_t(m) * size_t(K),
                                     rows * tile_k * sizeof(Input));
                         if (rows < tile_m)
@@ -963,7 +968,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         const uint64_t b_dma = resident_b ? resident_b->dma(0, 0)
                                                           : buffers.b.dma_addr;
                         const uint64_t a_dma = device_a
-                            ? device_a->dma_addr + size_t(m) * size_t(K) * sizeof(Input)
+                            ? device_a->dma_addr + (batch * a_bstride + m * size_t(K)) * sizeof(Input)
                             : buffers.a.dma_addr + count * buffers.a_stride;
                         const uint64_t c_dma = buffers.c.dma_addr + count * buffers.c_stride;
                         const uint64_t operand_dma = buffers.fuse_add
@@ -1075,6 +1080,22 @@ extern "C" int rk_npu_rk3562_f16f16f32(
     const uint16_t* a, const uint16_t* b, float* c) {
     return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c,
         [](float value, size_t, size_t) { return value; });
+}
+
+/* Same batched FP16 GEMM with B stored as [N][K] (dot-product rows, the
+ * natural attention-key layout).  One submit carries up to ChainSlots tasks,
+ * so a whole head batch runs per submit instead of one head per submit. */
+extern "C" int rk_npu_rk3562_f16f16f32_tb(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const uint16_t* a, const uint16_t* b, float* c) {
+    /* Only M x N tile shapes are useful here (attention score blocks); keeping
+     * tile_m at the 256-row default would pad every 128-row query block. */
+    const size_t tm = size_t(M) <= 256 ? size_t(M) : TileM;
+    const size_t tn = size_t(N) <= 256 ? size_t(N) : TileN;
+    return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+        RK_NPU_FUSE_NONE, nullptr, nullptr, /*transpose_b=*/true, nullptr, nullptr,
+        0, tm, tn);
 }
 
 rk_npu_rk3562_packed_b* packed_b_create_impl(
@@ -1348,9 +1369,9 @@ struct FusionEpilogue {
 rk_npu_rk3562_gemm_plan* plan_create_impl(
     rk_npu_iommu_domain* domain, int M, int N, int K, size_t tile_k,
     size_t tile_m, size_t tile_n, bool dynamic_b, int op, int gelu, bool half_output = false,
-    const float* bias = nullptr, bool fuse_residual = false) {
+    const float* bias = nullptr, bool fuse_residual = false, bool force_wide = false) {
     if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || tile_k == 0) return nullptr;
-    const bool wide = tile_n == size_t(N) && tile_n >= 256;
+    const bool wide = tile_n == size_t(N) && (tile_n >= 256 || force_wide);
     if (tile_m < 16 || tile_m > (wide ? MaxWideTileM : 256u) ||
         (!wide && tile_m % 16 != 0)) return nullptr;
     if (tile_n < 8 || tile_n > 65536 || tile_n % 8 != 0) return nullptr;
@@ -1433,19 +1454,23 @@ extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
 
 extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device(
     rk_npu_iommu_domain* domain, int M, int N, int K) {
-    if (!domain || domain->id != 0 || M <= 0 || N < 256 || N > 65535 || N % 8 ||
+    /* N < 256 uses the tiled (non-wide) half-output path, which is valid as
+     * long as N is a whole number of 8-channel groups.  Needed for 128-key
+     * attention score blocks. */
+    if (!domain || domain->id != 0 || M <= 0 || N < 8 || N > 65535 || N % 8 ||
         K <= 0 || K % 32 || std::getenv("RK_NPU_GEMM_NO_WIDE")) return nullptr;
     const size_t chunk = std::min(MaxWideTileM, (192 * 1024) / (size_t(K) * 2));
     if (chunk < 16) return nullptr;
     const size_t tile_m = std::max<size_t>(16, std::min<size_t>(M, chunk) / 16 * 16);
     if (size_t(M) > tile_m * ChainSlots) return nullptr;
-    return plan_create_impl(domain, M, N, K, K, tile_m, N, false, 0, 0, true);
+    return plan_create_impl(domain, M, N, K, K, tile_m, N, false, 0, 0, true, nullptr,
+                            false, true);
 }
 
 extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device_ep(
     rk_npu_iommu_domain* domain, int M, int N, int K,
     const rk_npu_rk3562_gemm_epilogue* epilogue) {
-    if (!domain || domain->id != 0 || M <= 0 || N < 256 || N > 65535 || N % 8 ||
+    if (!domain || domain->id != 0 || M <= 0 || N < 8 || N > 65535 || N % 8 ||
         K <= 0 || K % 32 || std::getenv("RK_NPU_GEMM_NO_WIDE")) return nullptr;
     if (!epilogue) return nullptr;
     const size_t chunk = std::min(MaxWideTileM, (192 * 1024) / (size_t(K) * 2));
@@ -1455,20 +1480,20 @@ extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device_ep
     const bool fuse = epilogue->fuse_residual != 0 || epilogue->bias != nullptr;
     return plan_create_impl(domain, M, N, K, K, tile_m, N, false,
                             fuse ? int(RK_NPU_FUSE_ADD) : int(RK_NPU_FUSE_NONE), 0,
-                            true, epilogue->bias, epilogue->fuse_residual != 0);
+                            true, epilogue->bias, epilogue->fuse_residual != 0, true);
 }
 
 extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device_exact(
     rk_npu_iommu_domain* domain, int M, int N, int K,
     const rk_npu_rk3562_gemm_epilogue* epilogue) {
-    if (!domain || domain->id != 0 || M < 16 || N < 256 || N > 65535 ||
+    if (!domain || domain->id != 0 || M < 16 || N < 8 || N > 65535 ||
         N % 8 || K <= 0 || K % 32 || !epilogue) return nullptr;
     const size_t chunk = std::min(MaxWideTileM, (192 * 1024) / (size_t(K) * 2));
     if (size_t(M) > chunk) return nullptr;
     const bool fuse = epilogue->fuse_residual != 0 || epilogue->bias != nullptr;
     return plan_create_impl(domain, M, N, K, K, size_t(M), N, false,
                             fuse ? int(RK_NPU_FUSE_ADD) : int(RK_NPU_FUSE_NONE), 0,
-                            true, epilogue->bias, epilogue->fuse_residual != 0);
+                            true, epilogue->bias, epilogue->fuse_residual != 0, true);
 }
 
 extern "C" int rk_npu_rk3562_gemm_plan_info(
@@ -1884,6 +1909,50 @@ extern "C" int rk_npu_rk3562_f16f16f16(
                 }, TilePrecision::FP16, op, operand);
     }
     return run_gemm<uint16_t, float>(domain, M, N, K, batches, a, b, c, epilogue);
+}
+
+/* Batched FP16 GEMM with exact M/N tiles and FP16 output.  The generic entry
+ * keeps the 256x128 tile, which wastes 4x the DPU output traffic when the
+ * caller's N is 64 (attention value matmul). */
+extern "C" int rk_npu_rk3562_f16f16f16_tiled(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const uint16_t* a, const uint16_t* b, uint16_t* c) {
+    const size_t tm = size_t(M) <= 256 ? size_t(M) : TileM;
+    const size_t tn = size_t(N) <= 256 ? size_t(N) : TileN;
+    /* HalfOutput makes the DPU write FP16 directly and the copy a raw walk,
+     * instead of one float->half epilogue call per element. */
+    return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, a, b, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+        RK_NPU_FUSE_NONE, nullptr, nullptr, false, nullptr, nullptr, 0, tm, tn);
+}
+
+/* Batched FP16 GEMM, B as [N][K], exact tiles, FP16 output. */
+extern "C" int rk_npu_rk3562_f16f16f16_tb_tiled(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const uint16_t* a, const uint16_t* b, uint16_t* c) {
+    const size_t tm = size_t(M) <= 256 ? size_t(M) : TileM;
+    const size_t tn = size_t(N) <= 256 ? size_t(N) : TileN;
+    return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, a, b, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+        RK_NPU_FUSE_NONE, nullptr, nullptr, /*transpose_b=*/true, nullptr, nullptr,
+        0, tm, tn);
+}
+
+/* Batched FP16 GEMM reading A from device memory (per-batch stride honoured),
+ * B as [N][K], exact tiles, FP16 output.  Lets a device-resident probability
+ * block feed the value matmul without a host round trip. */
+extern "C" int rk_npu_rk3562_f16f16f16_tb_tiled_device_a(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const rk_npu_mem* a, int a_batch_stride, const uint16_t* b, uint16_t* c) {
+    const size_t tm = size_t(M) <= 256 ? size_t(M) : TileM;
+    const size_t tn = size_t(N) <= 256 ? size_t(N) : TileN;
+    return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, nullptr, b, c,
+        [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+        RK_NPU_FUSE_NONE, nullptr, nullptr, /*transpose_b=*/true, nullptr, nullptr,
+        0, tm, tn, /*transpose_a=*/false, /*lda=*/0, /*ldb=*/0, /*ldc=*/0,
+        /*a_batch_stride=*/size_t(a_batch_stride > 0 ? a_batch_stride : M * K),
+        /*b_batch_stride=*/0, /*c_batch_stride=*/0, /*b_broadcast=*/false,
+        /*copy_output=*/true, a);
 }
 
 extern "C" int rk_npu_rk3562_f16_gelu(

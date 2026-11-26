@@ -286,6 +286,82 @@ cmake --build build --target test_rk3562_i8 test_rk3562_matmul test_rk3562_state
 ```
 
 
+### RK3562 DPU and DMA register notes
+
+#### Official MatMul register capture
+
+The direct GEMM backend was developed by comparing RK3562 command packets
+from the vendor MatMul API with the results of replay on the board. The
+backend constructs its own register packets and substitutes the DMA addresses
+of its own buffers. The offsets below are command-packet register offsets.
+
+| Block and offset | Role in RK3562 MatMul |
+| --- | --- |
+| CNA 0x1088 | Input A DMA address |
+| CNA 0x1110 | Packed weight B DMA address |
+| DPU 0x4018 | Output C DMA address |
+| CNA 0x1078 / 0x107c | Input tile geometry, including physical M and K |
+| CORE 0x301c / 0x3020 | Accumulator output geometry for physical M and N |
+| DPU 0x4024 / 0x4028 / 0x402c | Output row count, channel grouping and channel count |
+| DPU 0x4030 / 0x4034 | DPU output geometry, including physical N and M |
+
+In the captured FP16-input, FP32-output packet, DPU offsets 0x4010,
+0x4050, 0x40b8 and 0x40c0 were 0xa0000002, 0x00000126, 0x00000002 and
+0x04440102. The direct row-major FP16 GEMM path uses 0x40000002,
+0x00000002, 0x00000001 and 0x04440102 at those offsets. The geometry,
+stride and output precision settings must agree. See the full packet and
+wide-chain patch assembly in [rk_npu_rk3562.cpp](src/rk_npu_rk3562.cpp).
+
+Standalone ADD/MUL has its own vendor graph capture. It uses RDMA 0x5018
+and 0x5038 for its two FP16 inputs and the same DPU destination offset
+0x4018. See [rk_npu_rk3562_ops.cpp](src/rk_npu_rk3562_ops.cpp).
+
+#### Experimental Attention LUT
+
+See the [RK3562 DPU LUT programming guide](docs/RK3562_DPU_LUT.md) for the complete setup and compute packets, DMA layout, submission, and verification.
+
+An on-board prototype verified that the standalone DPU exponent LUT can write
+FP16 directly to DMA memory for the PV GEMM to consume. The initial command
+template came from a standalone SiLU graph. The tested command generator
+constructs the packets and exponent tables locally, so the prototype can run
+without the captured model file. This is an experimental path outside the
+current RK3562 Attention API.
+
+The values below are register offsets and settings for the tested **512-element
+FP16 tile**. They are a subset of the full command packet and must be used with
+the matching DPU/RDMA geometry and task chain.
+
+| Register offset | Tested value or address | Use in the prototype |
+| --- | --- | --- |
+| DPU 0x4018 | FP16 PV input DMA address + tile byte offset | LUT destination |
+| RDMA 0x5018 | Centered FP16 score DMA address + tile byte offset | LUT source |
+| DPU 0x4010 / 0x4050 | 0x40000002 / 0x00000002 | FP16 writeback configuration. With the other settings in place, changing 0x4050 from 0x126 to 0x2 resolved the submit timeout. |
+| DPU 0x4084 / 0x4088 | 0x00010001 / 0x8000f000 | Companion writeback settings |
+| DPU 0x40b8 / 0x40cc | 0x00000010 / 0x00000000 | Companion writeback settings for this tile |
+| DPU 0x4100 / 0x4104 | 0x00020000 or 0x00030000 / table entry | Select and populate the two LUT banks in the setup task |
+| DPU 0x4068 / 0x4108 / 0x410c | 0x67f80000 / 0x00000160 / 0x00050500 | LUT index gain (FP16 2040) and lookup configuration |
+| DPU 0x4110 / 0x4114 / 0x4118 / 0x411c | -32640 / -16320 / -16320 / 64 | LUT range boundaries, written as 32-bit values |
+| DPU 0x4120 / 0x4124 / 0x4128 / 0x412c | 0 | Tail settings for this curve |
+
+The two tables cover [-16, -8] and [-8, 0] and store
+round(32640 * exp(x)) + 16. The CPU centers the QK scores and applies the mask.
+The LUT writes the unnormalized FP16 weights directly into PV's input buffer.
+PV computes the weighted sum and the denominator in FP32 using V with an
+appended column of ones. The CPU removes the carrier from the numerator and
+denominator before dividing. Fully masked rows produce zero. The positive
+carrier also means that sufficiently small weights, such as exp(-12), can
+round to the carrier alone and disappear after correction.
+
+On RK3562 with 64 queries and 4096 KV tokens, the same-plan comparison against
+CPU NEON Softmax reduced full Attention latency by 4–7% without a mask and
+4–6% with a Boolean mask. This prototype was 10–15% slower with the tested
+causal mask because its LUT processed positions the CPU could skip. The timing
+used prepacked KV. Repacking the augmented V took 6.4–7.5 ms at 4096 tokens,
+so these measurements do not establish a gain when the KV cache is updated.
+Incremental packing of the denominator column remains a prerequisite for
+integrating this path into the cache.
+
+
 ## Build on RK3588
 
 Requirements: Linux with a compatible Rockchip `rknpu` DRM driver, CMake 3.16+,

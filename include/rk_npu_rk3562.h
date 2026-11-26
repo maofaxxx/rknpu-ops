@@ -37,6 +37,9 @@ int rk_npu_rk3562_i8i8f32(rk_npu_iommu_domain* domain, int M, int N, int K, int 
  */
 int rk_npu_rk3562_f16f16f32(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                            const uint16_t* A, const uint16_t* B, float* C);
+/* Same, with B laid out as [N][K] per batch (K contiguous) instead of [K][N]. */
+int rk_npu_rk3562_f16f16f32_tb(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+                              const uint16_t* A, const uint16_t* B, float* C);
 
 
 /* Batch-major BF16 bit patterns, native BF16 NPU products. Partial K tiles
@@ -61,6 +64,19 @@ int rk_npu_rk3562_tf32tf32f32(rk_npu_iommu_domain* domain, int M, int N, int K, 
 int rk_npu_rk3562_f16f16f16(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                            const uint16_t* A, const uint16_t* B, rk_npu_fuse_op op,
                            const uint16_t* operand, uint16_t* C);
+/* Same without the fused operand, using exact MxN tiles (no 256x128 padding). */
+int rk_npu_rk3562_f16f16f16_tiled(rk_npu_iommu_domain* domain, int M, int N, int K,
+                                 int batches, const uint16_t* A, const uint16_t* B,
+                                 uint16_t* C);
+/* Same with B as [N][K] per batch (attention key/value dot-product rows). */
+int rk_npu_rk3562_f16f16f16_tb_tiled(rk_npu_iommu_domain* domain, int M, int N, int K,
+                                    int batches, const uint16_t* A, const uint16_t* B,
+                                    uint16_t* C);
+/* Same with A in device memory ([batches][M][K] FP16, per-batch stride in
+ * elements).  Nothing is copied from A to the host. */
+int rk_npu_rk3562_f16f16f16_tb_tiled_device_a(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
+    const rk_npu_mem* A, int a_batch_stride, const uint16_t* B, uint16_t* C);
 
 /* FP16 GEMM with FP32 channel bias and tanh GELU.  The bias+GELU epilogue runs
  * on the CPU in FP32 with one final rounding; the DPU LUT path stays disabled

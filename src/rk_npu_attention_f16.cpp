@@ -1207,8 +1207,20 @@ int rk_npu_attention_f16_query(const rk_npu_attention_f16_config* c,int capacity
     if(!c || !out || validate(*c))return RK_NPU_ERR_PARAM;
     int block_rows;return query_gqa(*c,capacity,rows,length,*out,block_rows,pipeline_policy());
 }
+#if defined(RK_NPU_SOC_RK3562)
+/* The native-layout task chain and the DPU LUT exponent below are programmed
+ * against the RK3588 register map.  RK3562 needs its own emitter (see the
+ * vendor FP16 recipe in rk_npu_rk3562.cpp) plus a matching LUT exponent task;
+ * until those exist, report the geometry as unsupported instead of submitting
+ * a job the driver will time out and then soft-reset.  The public API is
+ * identical on both SoCs so callers keep one call site. */
+static bool native_attention_available(){return false;}
+#else
+static bool native_attention_available(){return true;}
+#endif
 int rk_npu_attention_f16_cache_create(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config* c,rk_npu_attention_f16_cache** out){
-    if(!out)return RK_NPU_ERR_PARAM;*out=nullptr;if(!d || !c || validate(*c))return RK_NPU_ERR_PARAM;
+    if(!out)return RK_NPU_ERR_PARAM;*out=nullptr;
+    if(!native_attention_available() || !d || !c || validate(*c))return RK_NPU_ERR_PARAM;
     return api([&]{*out=new rk_npu_attention_f16_cache(d,*c,gqa_shape(*c));});
 }
 void rk_npu_attention_f16_cache_free(rk_npu_attention_f16_cache* c){delete c;}
@@ -1228,6 +1240,7 @@ int rk_npu_attention_f16_cache_truncate(rk_npu_attention_f16_cache* c,int length
     if(!c)return RK_NPU_ERR_PARAM;return api([&]{Lock lock(c->busy);c->truncate(length);});
 }
 int rk_npu_attention_f16_prepare(rk_npu_iommu_domain* d,const rk_npu_attention_f16_config* c,rk_npu_attention_f16_workspace** out){
+    if(!native_attention_available())return RK_NPU_ERR_PARAM;
     if(!out)return RK_NPU_ERR_PARAM;*out=nullptr;if(!d || !c || validate(*c))return RK_NPU_ERR_PARAM;
     return api([&]{*out=new rk_npu_attention_f16_workspace(d,*c,gqa_shape(*c));});
 }

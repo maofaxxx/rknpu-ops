@@ -31,6 +31,13 @@ int rk_npu_rk3562_elementwise_f16_device(
     rk_npu_iommu_domain* domain, int count, rk_npu_fuse_op op,
     const rk_npu_mem* a, const rk_npu_mem* b, const rk_npu_mem* c);
 
+/* DPU LUT exponential on contiguous FP16 device buffers. Supported shapes
+ * (rows, cols) are (16, 32) and (3584, 128). For x in [-16, 0], the
+ * FP16 output approximates 32640*exp(x)+16. Caller owns cache sync. */
+int rk_npu_rk3562_lut_exp_f16_device(rk_npu_iommu_domain* domain, int rows,
+                                    int cols, const rk_npu_mem* a,
+                                    const rk_npu_mem* c);
+
 /* SiLU: x / (1 + exp(-x)); SwiGLU: silu(gate) * up with [rows, 2*width]
  * gate columns followed by up columns. */
 int rk_npu_rk3562_silu_f16(rk_npu_iommu_domain* domain, int count,

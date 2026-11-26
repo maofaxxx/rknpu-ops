@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <sys/ioctl.h>
 #include <limits>
 #include <new>
 #include <type_traits>
@@ -53,6 +54,167 @@ int alloc_elementwise(rk_npu_iommu_domain* domain, ElementwiseBuffers& buffers, 
     const int rc = rk_npu_mem_alloc(domain, tiles * ElementwiseCommandBytes, RK_NPU_MEM_DATA_DEFAULT, &buffers.commands);
     if (rc) return rc;
     return rk_npu_mem_alloc(domain, tiles * sizeof(rknpu_task), RK_NPU_MEM_KERNEL_MAPPING, &buffers.task);
+}
+
+/* DPU LUT exponent for a [rows][cols] FP16 block, cols <= 128.
+ *
+ * Geometry and register values come from two on-board vendor captures:
+ *   cols=21,  rows=84    (tsa_256_opt3.rknn, exSoftmax13)
+ *   cols=128, rows=3584  (sdp_28x128x128x64.rknn, fused SDPA softmax)
+ * Both compile the exponent into ONE tile task per block plus one 1110-word
+ * setup task that loads the Q15 exponential table, so the formula is:
+ *   0x401c = rows, 0x4020 = cols-1, 0x4024 = rows/cols - 1,
+ *   0x4030 = (cols-1)<<16 | 1, 0x4034 = (rows/cols-1)<<16 | (cols-1),
+ *   0x40b8 = rows, RDMA 0x500c = cols-1, 0x5010 = rows/cols-1,
+ *   0x5014 = cols-1.
+ * The carrier table covers [-16, 0] and produces approximately 32640*exp(x)+16. */
+#include "rk_npu_rk3562_lut_packet.inc"
+
+constexpr size_t LutSetupWords = 1110;
+constexpr size_t LutPrefixWords = 1120;
+constexpr size_t LutTileWords = 86;
+
+static void emit_lut_tile(uint64_t* w, int rows, int cols, uint64_t in, uint64_t out) {
+    auto d = [&](int i, unsigned r, unsigned x) { w[i] = E(T_DPU, r, x); };
+    auto rd = [&](int i, unsigned a, unsigned x) { w[i] = E(T_RDMA, a, x); };
+    const bool wide = cols == 128;
+    const unsigned repeat = unsigned(wide ? rows / cols : rows) - 1u;
+    const unsigned inner = wide ? unsigned(cols) - 1u : 0;
+    const unsigned cm1 = unsigned(cols) - 1u;
+    d(0, 0x4004, 0x00000030);
+    rd(1, 0x5004, 0x00000030);
+    d(2, 0x400c, 0x000001e5);
+    d(3, 0x4010, 0x40000002);
+    d(4, 0x4014, 0);
+    d(5, 0x4018, uint32_t(out));
+    d(6, 0x401c, unsigned(rows));
+    d(7, 0x4020, inner);
+    d(8, 0x4024, repeat);
+    d(9, 0x4028, 0);
+    d(10, 0x402c, cm1);
+    d(11, 0x4030, (cm1 << 16) | 1u);
+    d(12, 0x4034, (repeat << 16) | inner);
+    d(13, 0x4038, 0x00000053);
+    d(14, 0x403c, 0);
+    d(15, 0x4040, 0);
+    d(16, 0x4044, 0);
+    d(17, 0x4048, 0x80000000);
+    d(18, 0x404c, 0x7fffffff);
+    d(19, 0x4050, 0x00000002);
+    d(20, 0x4054, 0);
+    d(21, 0x4058, 0x80000000);
+    d(22, 0x405c, 0x7fffffff);
+    d(23, 0x4060, 0x00020000);
+    d(24, 0x4064, 0x80000000);
+    d(25, 0x4068, uint32_t(rknpu2_matmul_open::bits::float_to_half(2040.f)) << 16);
+    d(26, 0x406c, 0x80000000);
+    d(27, 0x4070, 0x7fffffff);
+    d(28, 0x4074, 0x80000000);
+    d(29, 0x4078, 0x7fffffff);
+    d(30, 0x407c, 0x01004140);
+    d(31, 0x4080, 0);
+    d(32, 0x4084, 0x00010001);
+    d(33, 0x4088, 0x8000f000);
+    d(34, 0x408c, 0x7fffffff);
+    d(35, 0x4090, 0);
+    d(36, 0x4094, 0);
+    d(37, 0x4098, 0);
+    d(38, 0x409c, 0);
+    d(39, 0x40a0, 0);
+    d(40, 0x40a4, 0x80000000);
+    d(41, 0x40a8, 0x7fffffff);
+    d(42, 0x40ac, 0);
+    d(43, 0x40b0, 0x00010001);
+    d(44, 0x40b4, 0);
+    d(45, 0x40b8, unsigned(rows));
+    d(46, 0x40bc, 0);
+    d(47, 0x40c0, 0x00000002);
+    d(48, 0x40c8, 0);
+    d(49, 0x40cc, 0);
+    d(50, 0x4100, 0);
+    d(51, 0x4104, 0);
+    d(52, 0x4108, 0x00000160);
+    d(53, 0x410c, 0x00050500);
+    d(54, 0x4110, 0xffff8080);
+    d(55, 0x4114, 0xffffc040);
+    d(56, 0x4118, 0xffffc040);
+    d(57, 0x411c, 0x00000040);
+    d(58, 0x4120, 0);
+    d(59, 0x4124, 0);
+    d(60, 0x4128, 0);
+    d(61, 0x412c, 0);
+    rd(62, 0x500c, inner);
+    rd(63, 0x5010, repeat);
+    rd(64, 0x5014, cm1);
+    rd(65, 0x5018, uint32_t(in));
+    rd(66, 0x501c, 0);
+    rd(67, 0x5020, 0);
+    rd(68, 0x5028, 0);
+    rd(69, 0x502c, 0);
+    rd(70, 0x5034, 0x00000001);
+    rd(71, 0x5038, 0);
+    rd(72, 0x5040, 0);
+    rd(73, 0x5044, 0x00017849);
+    rd(74, 0x5048, 0);
+    rd(75, 0x504c, 0);
+    rd(76, 0x5064, 0);
+    rd(77, 0x506c, 0);
+    rd(78, 0x5078, 0);
+    rd(79, 0x507c, 0);
+    w[80] = E(T_CORE, 0x8028, 0x0000000c);
+    w[81] = E(T_CORE, 0x802c, 0xffffffff);
+}
+
+int prepare_lut_exp(ElementwiseBuffers& buffers, int rows, int cols, uint64_t input,
+                    uint64_t output, const rk_npu_ctx* ctx, rk_npu_mem* task_mem) {
+    auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+    for (size_t i = 0; i < 82; ++i) {
+        const auto& c = kLutExpConfig[i];
+        uint64_t val = c[2];
+        if (c[0] == 0x1001 && c[1] == 0x4018) val = uint32_t(output);
+        if (c[0] == 0x2001 && c[1] == 0x5018) val = uint32_t(input);
+        words[i] = E(c[0], c[1], val);
+    }
+    for (int bank = 0; bank < 2; ++bank) {
+        words[82 + bank * 514] = E(T_DPU, 0x4100, unsigned(2 | bank) << 16);
+        for (int i = 0; i < 513; ++i) {
+            /* carrier exponential round(32640*exp(x))+16 over [-16, 0]. */
+            const double x = -16. + bank * 8. + std::min(i, 510) * (8. / 510.);
+            const unsigned code = unsigned(int(std::nearbyint(std::exp(x) * 32640.)) + 16);
+            words[83 + bank * 514 + i] = E(T_DPU, 0x4104, code);
+        }
+    }
+    words[LutSetupWords + 0] =
+        E(T_PC_REG, R_PC_BASE_ADDRESS, uint32_t(buffers.commands.dma_addr +
+                                                LutPrefixWords * sizeof(uint64_t)));
+    words[LutSetupWords + 1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, 42);
+    words[LutSetupWords + 2] = E(0x0041, 0x0000, 0x00000000);
+    words[LutSetupWords + 3] = E(0x0081, 0x0008, 0x00000018);
+    uint64_t* w = words + LutPrefixWords;
+    emit_lut_tile(w, rows, cols, input, output);
+    w[82] = 0;
+    w[83] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, 0);
+    w[84] = E(0x0041, 0x0000, 0x00000000);
+    w[85] = E(0x0081, 0x0008, 0x00000018);
+    auto* tasks = static_cast<rknpu_task*>(task_mem->vaddr);
+    std::memset(tasks, 0, 2 * sizeof(rknpu_task));
+    for (int i = 0; i < 2; ++i) {
+        tasks[i].op_idx = 1;
+        tasks[i].enable_mask = 0x18;
+        tasks[i].int_mask = 0x300;
+        tasks[i].int_clear = 0x1ffff;
+        tasks[i].regcfg_amount = i == 0 ? uint32_t(LutSetupWords) : 82;
+        tasks[i].regcmd_addr = buffers.commands.dma_addr +
+                               (i == 0 ? 0 : LutPrefixWords) * sizeof(uint64_t);
+    }
+    rk_npu_mem sync{};
+    const int rc = rk_npu_mem_view(&buffers.commands, 0,
+                                   (LutPrefixWords + LutTileWords) * sizeof(uint64_t),
+                                   &sync);
+    if (rc) return rc;
+    if (rk_npu_mem_sync(const_cast<rk_npu_ctx*>(ctx), &sync, RK_NPU_SYNC_TO_DEVICE)) return RK_NPU_ERR_IO;
+    (void)task_mem;
+    return RK_NPU_OK;
 }
 
 int prepare_elementwise(ElementwiseBuffers& buffers, bool multiply,
@@ -261,6 +423,46 @@ extern "C" int rk_npu_rk3562_scale_f16(
     for (int i = 0; i < count; ++i)
         c[i] = float_to_half(half_to_float(a[i]) * scale);
     return RK_NPU_OK;
+}
+
+extern "C" int rk_npu_rk3562_lut_exp_f16_device(
+    rk_npu_iommu_domain* domain, int rows, int cols, const rk_npu_mem* a,
+    const rk_npu_mem* c) try {
+    if (!domain || !a || !c ||
+        !((rows == 16 && cols == 32) || (rows == 3584 && cols == 128)))
+        return RK_NPU_ERR_PARAM;
+    if (a->iommu_domain_id != domain->id || c->iommu_domain_id != domain->id)
+        return RK_NPU_ERR_DOMAIN;
+    const size_t bytes = size_t(rows) * size_t(cols) * 2;
+    if (a->size < bytes || c->size < bytes || a->dma_addr > UINT32_MAX ||
+        c->dma_addr > UINT32_MAX || a->size - 1 > UINT32_MAX - a->dma_addr ||
+        c->size - 1 > UINT32_MAX - c->dma_addr)
+        return RK_NPU_ERR_PARAM;
+    const size_t command_words = LutPrefixWords + LutTileWords;
+    ElementwiseBuffers buffers{domain->ctx};
+    int step = rk_npu_mem_alloc(domain, command_words * sizeof(uint64_t),
+                                RK_NPU_MEM_DATA_DEFAULT, &buffers.commands);
+    if (step) { std::fprintf(stderr, "lut cmd alloc rc=%d\n", step); return RK_NPU_ERR_NOMEM; }
+    step = rk_npu_mem_alloc(domain, 2 * sizeof(rknpu_task),
+                            RK_NPU_MEM_KERNEL_MAPPING, &buffers.task);
+    if (step) { std::fprintf(stderr, "lut task alloc rc=%d\n", step); return RK_NPU_ERR_NOMEM; }
+    const int prepared = prepare_lut_exp(buffers, rows, cols, a->dma_addr, c->dma_addr,
+                                         domain->ctx, &buffers.task);
+    if (prepared) { std::fprintf(stderr, "lut prepare rc=%d\n", prepared); return prepared; }
+    rknpu_submit job{};
+    job.flags = RKNPU_JOB_PC;
+    job.timeout = 500;
+    job.task_number = 2;
+    job.task_obj_addr = buffers.task.obj_addr;
+    job.subcore_task[0] = {0, 2};
+    job.fence_fd = -1;
+    if (ioctl(domain->ctx->fd, IOCTL_SUBMIT, &job) < 0) {
+        std::fprintf(stderr, "lut submit ioctl failed\n");
+        return RK_NPU_ERR_SUBMIT;
+    }
+    return RK_NPU_OK;
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
 }
 
 extern "C" int rk_npu_rk3562_silu_f16(
