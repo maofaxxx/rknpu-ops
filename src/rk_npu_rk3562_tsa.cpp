@@ -163,6 +163,48 @@ static void pack_b_u16(uint16_t* dst, const uint16_t* V, int vdim, int vstride,
 #endif
 }
 
+/* Pack one 32-row k-block from a hot staging buffer into packed B. */
+static void pack_b_u16_block(uint16_t* dst, const uint16_t* rows, int vdim,
+                             int vstride, int Kpad, int Npad, int kb) {
+    for (int cb = 0; cb < Npad / 8; ++cb) {
+        const int n0 = cb * 8;
+        uint16_t* d = dst + (size_t(cb) * Kpad + size_t(kb) * 32) * 8;
+        if (n0 + 8 <= vdim) {
+            for (int kk0 = 0; kk0 < 32; kk0 += 8) {
+                uint16x8_t r0 = vld1q_u16(rows + size_t(kk0 + 0) * vstride + n0);
+                uint16x8_t r1 = vld1q_u16(rows + size_t(kk0 + 1) * vstride + n0);
+                uint16x8_t r2 = vld1q_u16(rows + size_t(kk0 + 2) * vstride + n0);
+                uint16x8_t r3 = vld1q_u16(rows + size_t(kk0 + 3) * vstride + n0);
+                uint16x8_t r4 = vld1q_u16(rows + size_t(kk0 + 4) * vstride + n0);
+                uint16x8_t r5 = vld1q_u16(rows + size_t(kk0 + 5) * vstride + n0);
+                uint16x8_t r6 = vld1q_u16(rows + size_t(kk0 + 6) * vstride + n0);
+                uint16x8_t r7 = vld1q_u16(rows + size_t(kk0 + 7) * vstride + n0);
+                uint16x8_t a0 = vtrn1q_u16(r0, r1), a1 = vtrn2q_u16(r0, r1);
+                uint16x8_t b0 = vtrn1q_u16(r2, r3), b1 = vtrn2q_u16(r2, r3);
+                uint16x8_t c0 = vtrn1q_u16(r4, r5), c1 = vtrn2q_u16(r4, r5);
+                uint16x8_t e0 = vtrn1q_u16(r6, r7), e1 = vtrn2q_u16(r6, r7);
+                uint16x8_t f0 = vtrn1q_u32(a0, b0), f1 = vtrn2q_u32(a0, b0);
+                uint16x8_t f2 = vtrn1q_u32(a1, b1), f3 = vtrn2q_u32(a1, b1);
+                uint16x8_t g0 = vtrn1q_u32(c0, e0), g1 = vtrn2q_u32(c0, e0);
+                uint16x8_t g2 = vtrn1q_u32(c1, e1), g3 = vtrn2q_u32(c1, e1);
+                vst1q_u16(d + 0 * 32 + kk0, vtrn1q_u64(f0, g0));
+                vst1q_u16(d + 1 * 32 + kk0, vtrn1q_u64(f2, g2));
+                vst1q_u16(d + 2 * 32 + kk0, vtrn1q_u64(f1, g1));
+                vst1q_u16(d + 3 * 32 + kk0, vtrn1q_u64(f3, g3));
+                vst1q_u16(d + 4 * 32 + kk0, vtrn2q_u64(f0, g0));
+                vst1q_u16(d + 5 * 32 + kk0, vtrn2q_u64(f2, g2));
+                vst1q_u16(d + 6 * 32 + kk0, vtrn2q_u64(f1, g1));
+                vst1q_u16(d + 7 * 32 + kk0, vtrn2q_u64(f3, g3));
+            }
+        } else {
+            for (int kk = 0; kk < 32; ++kk)
+                for (int c8 = 0; c8 < 8; ++c8)
+                    d[c8 * 32 + kk] = n0 + c8 < vdim
+                        ? rows[size_t(kk) * vstride + n0 + c8] : 0;
+        }
+    }
+}
+
 static int write_packed_b(rk_npu_tsa_f16_plan* p, const uint16_t* V) {
     const rk_npu_mem* b = rk_npu_rk3562_gemm_plan_b_mem(p->pv);
     if (!b || !b->vaddr) return RK_NPU_ERR_PARAM;
@@ -293,6 +335,25 @@ extern "C" int rk_npu_tsa_f16_plan_write_v_h(rk_npu_tsa_f16_plan* p,
     if (vstride <= 0) vstride = p->v_dim;
     pack_b_u16(static_cast<uint16_t*>(b->vaddr), V, p->v_dim, vstride, p->R,
                p->Kpad, p->Npad);
+    return rk_npu_mem_sync(p->domain->ctx, const_cast<rk_npu_mem*>(b),
+                           RK_NPU_SYNC_TO_DEVICE);
+}
+
+extern "C" int rk_npu_tsa_f16_plan_write_v_block(rk_npu_tsa_f16_plan* p,
+                                                  const uint16_t* rows,
+                                                  int v_stride, int kb) {
+    if (!p || !rows || kb < 0 || kb >= p->Kpad / 32) return RK_NPU_ERR_PARAM;
+    const rk_npu_mem* b = rk_npu_rk3562_gemm_plan_b_mem(p->pv);
+    if (!b || !b->vaddr) return RK_NPU_ERR_PARAM;
+    if (v_stride <= 0) v_stride = p->v_dim;
+    pack_b_u16_block(static_cast<uint16_t*>(b->vaddr), rows, p->v_dim, v_stride,
+                     p->Kpad, p->Npad, kb);
+    return RK_NPU_OK;
+}
+
+extern "C" int rk_npu_tsa_f16_plan_sync_v(rk_npu_tsa_f16_plan* p) {
+    const rk_npu_mem* b = p ? rk_npu_rk3562_gemm_plan_b_mem(p->pv) : nullptr;
+    if (!b || !b->vaddr) return RK_NPU_ERR_PARAM;
     return rk_npu_mem_sync(p->domain->ctx, const_cast<rk_npu_mem*>(b),
                            RK_NPU_SYNC_TO_DEVICE);
 }

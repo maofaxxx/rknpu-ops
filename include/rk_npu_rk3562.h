@@ -354,6 +354,12 @@ int rk_npu_tsa_f16_plan_write_v_f32(rk_npu_tsa_f16_plan* plan, const float* V);
 /* Same, from a host FP16 V ([heads*time][v_stride], row stride in elements;
  * pass 0 for v_dim).  Padding v_stride away from a power of two avoids the
  * 16 KB-stride cache-set thrash in the pack transpose. */
+/* Tiled V packing: write one 32-row k-block from a hot staging buffer into
+ * the plan's packed-B device buffer.  Call sync_v() once after the last block
+ * and use run_prepacked().  v_stride is the staging row stride in elements. */
+int rk_npu_tsa_f16_plan_write_v_block(rk_npu_tsa_f16_plan* plan,
+                                      const uint16_t* rows, int v_stride, int kb);
+int rk_npu_tsa_f16_plan_sync_v(rk_npu_tsa_f16_plan* plan);
 int rk_npu_tsa_f16_plan_write_v_h(rk_npu_tsa_f16_plan* plan, const uint16_t* V,
                                   int v_stride);
 int rk_npu_tsa_f16_plan_run_prepacked(rk_npu_tsa_f16_plan* plan,
