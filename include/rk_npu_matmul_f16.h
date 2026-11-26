@@ -127,6 +127,44 @@ int rk_npu_matmul_f16_run(rk_npu_ctx* ctx, rk_npu_matmul_f16_plan* plan,
                           rk_npu_mem* operand, rk_npu_mem* output);
 void rk_npu_matmul_f16_plan_free(rk_npu_matmul_f16_plan* plan);
 
+/* Wide FP16 device-output plan (common API, implemented by the selected SoC
+ * backend).  C is row-major FP16 [M,N] and stays in NPU memory; use
+ * output_mem()/output_rows() to consume it.  bias and residual are optional
+ * DPU epilogue operands: D = A@B + bias + residual.  residual is row-major
+ * FP16 [M,N] in host memory for run_host_a() and device memory for
+ * run_device_a().  A SoC backend that does not implement this path returns
+ * NULL from create(); callers can fall back to the portable fp16 plan. */
+typedef struct rk_npu_matmul_f16_device_plan rk_npu_matmul_f16_device_plan;
+typedef struct {
+    const float* bias;   /* FP32[N], may be NULL */
+    int fuse_residual;   /* 1 = add the residual tile */
+} rk_npu_matmul_f16_epilogue;
+
+rk_npu_matmul_f16_device_plan* rk_npu_matmul_f16_device_plan_create(
+    rk_npu_iommu_domain* domain, int M, int N, int K,
+    const rk_npu_matmul_f16_epilogue* epilogue);
+int rk_npu_matmul_f16_device_plan_pack_b(
+    rk_npu_matmul_f16_device_plan* plan, const uint16_t* B_rowmajor_kn);
+int rk_npu_matmul_f16_device_plan_run_host_a(
+    rk_npu_matmul_f16_device_plan* plan, int M, const uint16_t* A_rowmajor_mk,
+    const uint16_t* residual_mn);
+int rk_npu_matmul_f16_device_plan_run_device_a(
+    rk_npu_matmul_f16_device_plan* plan, int M, const rk_npu_mem* A,
+    const rk_npu_mem* residual_mn);
+const rk_npu_mem* rk_npu_matmul_f16_device_plan_output_mem(
+    const rk_npu_matmul_f16_device_plan* plan);
+int rk_npu_matmul_f16_device_plan_output_rows(
+    const rk_npu_matmul_f16_device_plan* plan);
+void rk_npu_matmul_f16_device_plan_free(rk_npu_matmul_f16_device_plan* plan);
+
+/* Compact FP16 attention (common API).  Q/K/V are [heads,queries,dim],
+ * [heads,keys,dim], [heads,keys,dim]; output is [heads,queries,dim].  The
+ * selected SoC backend implements this entry point. */
+int rk_npu_attention_f16_run_compact(
+    rk_npu_iommu_domain* domain, int heads, int kv_heads, int queries,
+    int keys, int dim, const uint16_t* Q, const uint16_t* K,
+    const uint16_t* V, float scale, uint16_t* output);
+
 /* Same-shape distinct-weight FP16 BMM.  cfg describes one item and must use
  * RK_NPU_FUSE_NONE.  Host tensors are compact batch-major A[B,M,K], B[B,K,N]
  * and D[B,M,N].  Packed device buffers concatenate the per-item layouts.  One

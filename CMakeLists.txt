@@ -126,9 +126,12 @@ if(RK_NPU_SOC STREQUAL "rk3562")
   list(APPEND RK_NPU_SRCS src/rk_npu_rk3562.cpp src/rk_npu_rk3562_attention.cpp
        src/rk_npu_rk3562_linear.cpp
        src/rk_npu_rk3562_ops.cpp
-       src/rk_npu_rk3562_gdn.cpp)
+       src/rk_npu_rk3562_gdn.cpp
+       src/rk_npu_rk3562_tsa.cpp)
   list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h
        include/rk_npu_rk3562_ops.h)
+else()
+  list(APPEND RK_NPU_SRCS src/rk_npu_device_plan_generic.cpp)
 endif()
 
 # ---- the C-ABI shared library (callable like librknnrt.so) ----

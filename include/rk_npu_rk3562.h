@@ -269,6 +269,29 @@ rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
  * constructors use the FP32 output format. */
 rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device(
     rk_npu_iommu_domain* domain, int M, int N, int K);
+/* Wide FP16 device plan with an optional DPU epilogue.
+ * bias: FP32[N], folded into the staged epilogue operand (may be NULL).
+ * fuse_residual: when non-zero, run_device_a_ep() adds a caller-supplied
+ * FP16 residual tile in the same DPU pass, i.e. C = A@B + bias + residual.
+ *
+ * The fused ADD reads its operand in the DPU half-surface layout.  The run
+ * function stages a row-major residual into that layout on the CPU; for large
+ * N this staging can be slower than running the GEMM and a separate
+ * rk_npu_rk3562_add_f16() device pass.  The fused path is fastest when the
+ * residual is already in that layout (or for bias-only, whose tile is staged
+ * once at plan creation). */
+typedef struct {
+    const float* bias;
+    int fuse_residual;
+} rk_npu_rk3562_gemm_epilogue;
+rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device_ep(
+    rk_npu_iommu_domain* domain, int M, int N, int K,
+    const rk_npu_rk3562_gemm_epilogue* epilogue);
+/* Same as create_f16_device_ep but keeps M exactly (no 16-row rounding).
+ * Useful for small-M attention tails; M must fit the wide A chunk. */
+rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_f16_device_exact(
+    rk_npu_iommu_domain* domain, int M, int N, int K,
+    const rk_npu_rk3562_gemm_epilogue* epilogue);
 int rk_npu_rk3562_gemm_plan_info(const rk_npu_rk3562_gemm_plan* plan,
                                  rk_npu_rk3562_gemm_info* info);
 int rk_npu_rk3562_gemm_plan_pack_b(rk_npu_rk3562_gemm_plan* plan,
@@ -283,6 +306,67 @@ int rk_npu_rk3562_gemm_plan_run_device(rk_npu_rk3562_gemm_plan* plan, int M,
  * synchronization of A and of the output buffer. */
 int rk_npu_rk3562_gemm_plan_run_device_a(rk_npu_rk3562_gemm_plan* plan, int M,
                                          const rk_npu_mem* a);
+/* Epilogue variant of run_device_a().  residual is a caller-owned row-major
+ * FP16 M x N device tensor; it is only read when the plan was created with
+ * fuse_residual.  The residual is staged in plan-owned memory, so the run
+ * function synchronizes it internally. */
+int rk_npu_rk3562_gemm_plan_run_device_a_ep(rk_npu_rk3562_gemm_plan* plan,
+                                            int M, const rk_npu_mem* a,
+                                            const rk_npu_mem* residual);
+int rk_npu_rk3562_gemm_plan_run_host_a_ep(rk_npu_rk3562_gemm_plan* plan,
+                                          int M, const uint16_t* a,
+                                          const uint16_t* residual);
+/* Packed-B device buffer of a wide device plan (created by pack_b).  The
+ * layout is the CNA surface layout [n/8][k/TileK][8][TileK]; callers that
+ * produce B themselves can write this buffer and skip pack_b(). */
+const rk_npu_mem* rk_npu_rk3562_gemm_plan_b_mem(
+    const rk_npu_rk3562_gemm_plan* plan);
+
+/* Fused temporal self-attention core: batched multi-head QK, softmax, PV.
+ * Q/K are [heads*time, qk_dim], V/out are [heads*time, v_dim].  All heads are
+ * packed into one QK and one PV GEMM so the per-head task/write-back overhead
+ * is amortized.  General shapes are padded to the DPU alignment internally. */
+typedef struct rk_npu_tsa_f16_plan rk_npu_tsa_f16_plan;
+typedef struct {
+    int heads;
+    int time;
+    int qk_dim;
+    int v_dim;
+    int use_lut;   /* reserved: 0 = CPU softmax, 1 = DPU LUT softmax */
+    int kv_heads;  /* 0 or heads = MHA; < heads = GQA (grouped path) */
+    unsigned core_mask; /* RK3588 multi-core; RK3562 uses 1 */
+    int kv_tile;   /* QK KV-length tile; 0 = one block */
+    float softmax_scale; /* 0 = 1/sqrt(qk_dim) */
+} rk_npu_tsa_f16_config;
+rk_npu_tsa_f16_plan* rk_npu_tsa_f16_plan_create(
+    rk_npu_iommu_domain* domain, const rk_npu_tsa_f16_config* config);
+int rk_npu_tsa_f16_plan_run(rk_npu_tsa_f16_plan* plan,
+                            const uint16_t* Q, const uint16_t* K,
+                            const uint16_t* V, uint16_t* out);
+/* Fast path: V is already in the plan's packed-B layout (returned by
+ * v_mem()).  A producer can write that buffer directly, avoiding the
+ * per-chunk row-major pack. */
+const rk_npu_mem* rk_npu_tsa_f16_plan_v_mem(const rk_npu_tsa_f16_plan* plan);
+/* Pack a host float32 V ([heads*time][v_dim], row-major) straight into the
+ * plan's packed-B device buffer and sync it, so run_prepacked() can be used
+ * without the per-call row-major pack. */
+int rk_npu_tsa_f16_plan_write_v_f32(rk_npu_tsa_f16_plan* plan, const float* V);
+/* Same, from a host FP16 V ([heads*time][v_stride], row stride in elements;
+ * pass 0 for v_dim).  Padding v_stride away from a power of two avoids the
+ * 16 KB-stride cache-set thrash in the pack transpose. */
+int rk_npu_tsa_f16_plan_write_v_h(rk_npu_tsa_f16_plan* plan, const uint16_t* V,
+                                  int v_stride);
+int rk_npu_tsa_f16_plan_run_prepacked(rk_npu_tsa_f16_plan* plan,
+                                      const uint16_t* Q, const uint16_t* K,
+                                      uint16_t* out);
+/* Device-output variant: leaves the PV result in the plan's C buffer.  The
+ * next NPU op can consume output_mem() directly, avoiding the 1.4 MB host
+ * copy.  Rows 0..heads*time-1 are valid, row stride is aligned v_dim. */
+int rk_npu_tsa_f16_plan_run_device(rk_npu_tsa_f16_plan* plan,
+                                   const uint16_t* Q, const uint16_t* K);
+const rk_npu_mem* rk_npu_tsa_f16_plan_output_mem(
+    const rk_npu_tsa_f16_plan* plan);
+void rk_npu_tsa_f16_plan_free(rk_npu_tsa_f16_plan* plan);
 void rk_npu_rk3562_gemm_plan_free(rk_npu_rk3562_gemm_plan* plan);
 
 /* Three B execution modes for the same plan.  run_host() packs B into the
