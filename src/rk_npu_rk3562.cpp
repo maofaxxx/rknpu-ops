@@ -1946,9 +1946,23 @@ extern "C" int rk_npu_rk3562_f16f16f16_tb_tiled_device_a(
     const rk_npu_mem* a, int a_batch_stride, const uint16_t* b, uint16_t* c) {
     const size_t tm = size_t(M) <= 256 ? size_t(M) : TileM;
     const size_t tn = size_t(N) <= 256 ? size_t(N) : TileN;
+    // Reuse one persistent tile buffer: per-call allocation of the A/B/C DMA
+    // planes dominated the small batched attention PV.  Calls are serialized.
+    static TileBuffers* scratch = nullptr;
+    static int last_m = -1, last_n = -1, last_k = -1, last_batches = -1;
+    if (!scratch) scratch = new TileBuffers();
+    if (scratch->ctx != domain->ctx || last_m != M || last_n != N ||
+        last_k != K || last_batches != batches) {
+        scratch->reset();
+        scratch->ctx = domain->ctx;
+        last_m = M;
+        last_n = N;
+        last_k = K;
+        last_batches = batches;
+    }
     return run_gemm<uint16_t, float, true>(domain, M, N, K, batches, nullptr, b, c,
         [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
-        RK_NPU_FUSE_NONE, nullptr, nullptr, /*transpose_b=*/true, nullptr, nullptr,
+        RK_NPU_FUSE_NONE, nullptr, scratch, /*transpose_b=*/true, nullptr, nullptr,
         0, tm, tn, /*transpose_a=*/false, /*lda=*/0, /*ldb=*/0, /*ldc=*/0,
         /*a_batch_stride=*/size_t(a_batch_stride > 0 ? a_batch_stride : M * K),
         /*b_batch_stride=*/0, /*c_batch_stride=*/0, /*b_broadcast=*/false,
