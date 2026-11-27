@@ -70,12 +70,13 @@ struct TileBuffers {
     bool fuse_add = false;
     bool bias_static = false;
     bool c_shared = false;
+    bool a_shared = false;
 
     ~TileBuffers() { reset(); }
 
     void reset() {
         for (auto* buffer : {&task, &commands, &c, &b, &a, &bias, &operand}) {
-            if (buffer == &c && c_shared) {
+            if ((buffer == &c && c_shared) || (buffer == &a && a_shared)) {
                 *buffer = rk_npu_mem{};
                 continue;
             }
@@ -96,6 +97,7 @@ struct TileBuffers {
         fuse_add = false;
         bias_static = false;
         c_shared = false;
+        a_shared = false;
     }
 };
 
@@ -255,6 +257,12 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
             const int result = shared_activation_get(domain, bytes, flags, 1, buffer);
             if (result != RK_NPU_OK) return result;
             buffers.c_shared = true;
+            continue;
+        }
+        if (share_ac && buffer == &buffers.a && !(fused && !wide)) {
+            const int result = shared_activation_get(domain, bytes, flags, 0, buffer);
+            if (result != RK_NPU_OK) return result;
+            buffers.a_shared = true;
             continue;
         }
         const int result = rk_npu_mem_alloc(domain, bytes, flags, buffer);
