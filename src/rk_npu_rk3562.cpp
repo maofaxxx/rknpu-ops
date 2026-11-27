@@ -69,11 +69,16 @@ struct TileBuffers {
     bool has_bias = false;
     bool fuse_add = false;
     bool bias_static = false;
+    bool c_shared = false;
 
     ~TileBuffers() { reset(); }
 
     void reset() {
         for (auto* buffer : {&task, &commands, &c, &b, &a, &bias, &operand}) {
+            if (buffer == &c && c_shared) {
+                *buffer = rk_npu_mem{};
+                continue;
+            }
             if (buffer->handle) rk_npu_mem_free(ctx, buffer);
             *buffer = rk_npu_mem{};
         }
@@ -90,6 +95,7 @@ struct TileBuffers {
         has_bias = false;
         fuse_add = false;
         bias_static = false;
+        c_shared = false;
     }
 };
 
@@ -166,11 +172,40 @@ size_t resolve_k_tile(size_t K, int k_tile, int split_k, TilePrecision precision
     return tile < 1 ? 1 : tile;
 }
 
+struct SharedActivation {
+    rk_npu_ctx* ctx;
+    size_t bytes;
+    uint32_t flags;
+    int role;
+    rk_npu_mem mem;
+};
+
+int shared_activation_get(rk_npu_iommu_domain* domain, size_t bytes,
+                          uint32_t flags, int role, rk_npu_mem* out) {
+    static std::vector<SharedActivation> pool;
+    for (const auto& entry : pool)
+        if (entry.ctx == domain->ctx && entry.bytes == bytes &&
+            entry.flags == flags && entry.role == role) {
+            *out = entry.mem;
+            return RK_NPU_OK;
+        }
+    SharedActivation entry{domain->ctx, bytes, flags, role, rk_npu_mem{}};
+    const int rc = rk_npu_mem_alloc(domain, bytes, flags, &entry.mem);
+    if (rc != RK_NPU_OK) return rc;
+    pool.push_back(entry);
+    *out = entry.mem;
+    return RK_NPU_OK;
+}
+
+static int g_share_c = 1;
+extern "C" void rk_npu_set_share_c(int enable) { g_share_c = enable; }
+
 int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecision precision,
                  size_t tile_k, bool resident, bool half_output = false,
                  rk_npu_fuse_op op = RK_NPU_FUSE_NONE, size_t slots = ChainSlots,
                  bool standalone_add = false, bool gelu = false, size_t tile_m = TileM, size_t tile_n = TileN,
-                 bool wide = false, const float* bias_host = nullptr, bool fuse_residual = false) {
+                 bool wide = false, const float* bias_host = nullptr, bool fuse_residual = false,
+                 bool share_ac = false) {
     buffers.tile_m = tile_m;
     buffers.tile_n = tile_n;
     buffers.tile_k = tile_k;
@@ -216,6 +251,12 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         if (buffer == &buffers.a) bytes = slots * buffers.a_stride;
         if (buffer == &buffers.b) bytes = wide ? weight_bytes : slots * buffers.b_stride;
         if (buffer == &buffers.c) bytes = slots * buffers.c_stride;
+        if (share_ac && buffer == &buffers.c) {
+            const int result = shared_activation_get(domain, bytes, flags, 1, buffer);
+            if (result != RK_NPU_OK) return result;
+            buffers.c_shared = true;
+            continue;
+        }
         const int result = rk_npu_mem_alloc(domain, bytes, flags, buffer);
         if (result != RK_NPU_OK) return result;
     }
@@ -1405,7 +1446,7 @@ rk_npu_rk3562_gemm_plan* plan_create_impl(
     p->slots = slots;
     const int rc = prepare_tile(domain, p->buffers, TilePrecision::FP16, tile_k,
                                 !dynamic_b, half_output, static_cast<rk_npu_fuse_op>(op), slots, false, false,
-                                tile_m, tile_n, wide, bias, fuse_residual);
+                                tile_m, tile_n, wide, bias, fuse_residual, g_share_c != 0);
     if (rc != RK_NPU_OK) { delete p; return nullptr; }
     auto* plan = new (std::nothrow) rk_npu_rk3562_gemm_plan{};
     if (!plan) { delete p; return nullptr; }

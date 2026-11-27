@@ -7,6 +7,8 @@
 
 #ifdef __cplusplus
 extern "C" {
+
+void rk_npu_set_share_c(int enable);
 #endif
 
 /* RK3562 GEMM entry points use compact row-major or batch-major host
