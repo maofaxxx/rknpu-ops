@@ -126,6 +126,7 @@ Runtime settings are described in [ENV.md](ENV.md) and the operator guides.
 | Floating MM autotuning | [rk_npu_mm_tune.h](include/rk_npu_mm_tune.h) | Static FP16/BF16 weights, complete-call layout/tile search, resident weights and load-only profiles; FP16 supports device partial reduction; [guide](docs/MM.md#浮点-mm-显式自动调优) |
 | Legacy INT8 BMM | [rk_npu_matmul.h](include/rk_npu_matmul.h) | Distinct weights per batch item |
 | Add + RMSNorm | [rk_npu_add_rmsnorm_f16.h](include/rk_npu_add_rmsnorm_f16.h) | Fixed shapes: M=1/128, D=4096, eps=1e-5 |
+| ONNX-style LSTM | [rk_npu_lstm_f16.h](include/rk_npu_lstm_f16.h) | RK3562/RK3588; forward/reverse/bidirectional, GEMM-based |
 
 See [API and implementation notes](docs/API.md) for ownership, layouts, tuning,
 compression, execution examples and detailed limits. Experimental private W4
@@ -175,6 +176,24 @@ int rc = rk_npu_w4a8_run_ffn_f32(gate_up_workspace, gate_up_weights,
 rounding and packing as `run_f32`, while `times.down.activation_scan_us` is zero:
 Down directly references the locked gate/up workspace's row scales. Nonfinite
 middle values fail before Down submits.
+
+## RK3562 / RK3588 LSTM
+
+`rk_npu_lstm_f16` implements the ONNX LSTM equations on both SoCs.  RK3562 uses
+the resident packed-B GEMM plans; RK3588 uses the `rk_npu_mm` host-FP32 path
+with resident packed weights and optional fused FP32 bias.  The input projection is one GEMM over
+all timesteps; each recurrent step is one GEMM for `H @ R^T`; gate arithmetic
+and the state update run on the CPU in FP32.  Weights use the ONNX layout
+`W[D][4H][I]`, `R[D][4H][H]`, `B[D][8H]` (gate order `i, o, f, c`), and the
+caller supplies FP16 bit patterns for `W`/`R`.  Forward, reverse and
+bidirectional cells are supported, with optional initial `h0`/`c0`.  A
+bidirectional cell batches both directions into one plan submission on RK3562.
+
+The gate path uses a 1024-entry tanh table with linear interpolation
+(`src/rk_npu_fast_math.h`), keeping `rel_rms` around `3–7e-5` against an FP32
+reference; the GEMM path itself is unchanged.  On RK3562, an `S=1, B=6, I=40,
+H=40` cell takes about 0.11 ms and an `S=6, B=1, I=40, H=32` bidirectional cell
+about 0.49 ms in the board test.
 
 ## Attention and KV cache
 
