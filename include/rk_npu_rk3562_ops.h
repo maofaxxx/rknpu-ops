@@ -68,6 +68,14 @@ int rk_npu_rk3562_gemm_sigmoid_f16_device(
     rk_npu_iommu_domain* domain, rk_npu_rk3562_gemm_plan* plan, int M,
     const uint16_t* a, const rk_npu_mem* out);
 
+/* Experimental one-step LSTM cell: gate GEMM + sigmoid/tanh + cell update in
+ * one submit.  The plan must produce four 512-wide gate blocks (N=2048) and
+ * c_in/c_out/h are 512-element FP16 device buffers. */
+int rk_npu_rk3562_lstm_cell_f16_device(
+    rk_npu_iommu_domain* domain, rk_npu_rk3562_gemm_plan* plan, int M,
+    const uint16_t* a, const rk_npu_mem* c_in, const rk_npu_mem* c_out,
+    const rk_npu_mem* h_out);
+
 /* SiLU: x / (1 + exp(-x)); SwiGLU: silu(gate) * up with [rows, 2*width]
  * gate columns followed by up columns. */
 int rk_npu_rk3562_silu_f16(rk_npu_iommu_domain* domain, int count,
