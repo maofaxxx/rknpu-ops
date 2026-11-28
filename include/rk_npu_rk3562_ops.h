@@ -61,6 +61,13 @@ rk_npu_rk3562_sigmoid_op* rk_npu_rk3562_sigmoid_op_create(
 int rk_npu_rk3562_sigmoid_op_run(rk_npu_rk3562_sigmoid_op* op);
 void rk_npu_rk3562_sigmoid_op_free(rk_npu_rk3562_sigmoid_op* op);
 
+/* Experimental mixed chain: run a half-output GEMM plan, then the DPU sigmoid
+ * chain on its gate buffer, in one submit.  out is a 512-element FP16 device
+ * buffer.  Shapes: the plan must be the small-N FP16 device form. */
+int rk_npu_rk3562_gemm_sigmoid_f16_device(
+    rk_npu_iommu_domain* domain, rk_npu_rk3562_gemm_plan* plan, int M,
+    const uint16_t* a, const rk_npu_mem* out);
+
 /* SiLU: x / (1 + exp(-x)); SwiGLU: silu(gate) * up with [rows, 2*width]
  * gate columns followed by up columns. */
 int rk_npu_rk3562_silu_f16(rk_npu_iommu_domain* domain, int count,

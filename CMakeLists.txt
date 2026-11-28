@@ -200,6 +200,8 @@ add_executable(test_dpu_sigmoid tests/test_dpu_sigmoid.cpp)
 target_link_libraries(test_dpu_sigmoid PRIVATE rk_npu_matmul)
 add_executable(probe_f16_plan tests/probe_f16_plan.cpp)
 target_link_libraries(probe_f16_plan PRIVATE rk_npu_matmul)
+add_executable(test_gemm_sigmoid tests/test_gemm_sigmoid.cpp)
+target_link_libraries(test_gemm_sigmoid PRIVATE rk_npu_matmul)
 
 if(RK_NPU_SOC STREQUAL "rk3562")
   add_executable(test_rk3562_i8 tests/test_rk3562_i8.cpp)

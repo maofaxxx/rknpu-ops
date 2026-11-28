@@ -367,6 +367,10 @@ int rk_npu_rk3562_gemm_plan_run(rk_npu_rk3562_gemm_plan* plan, int M,
                                 const uint16_t* a, float* c);
 int rk_npu_rk3562_gemm_plan_run_device(rk_npu_rk3562_gemm_plan* plan, int M,
                                        const uint16_t* a);
+/* Experimental: build the plan body without submitting, for mixed PC chains. */
+int rk_npu_rk3562_gemm_plan_capture_body(
+    rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
+    uint64_t* out, size_t capacity, size_t* words);
 /* Device-A variant: A is a caller-owned row-major FP16 buffer already in NPU
  * memory, padded to plan_output_rows() rows.  Both A and C stay device-side;
  * this is the pure submit path for chaining GEMMs.  The caller owns cache

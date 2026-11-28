@@ -2115,6 +2115,36 @@ extern "C" int rk_npu_rk3562_gemm_plan_run_device(
     return rk_npu_rk3562_gemm_run_packed_device(plan, M, a, p->owned_b);
 }
 
+/* Experimental: build the plan's register body for this A but do not submit.
+ * The caller can append DPU bodies and write one mixed PC chain. */
+extern "C" int rk_npu_rk3562_gemm_plan_capture_body(
+    rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
+    uint64_t* out, size_t capacity, size_t* words) {
+    if (!plan || !plan->impl || !a || !out || !words) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    if (!p->owned_b) return RK_NPU_ERR_PARAM;
+    struct Guard {
+        std::vector<DeferredChain>* prev;
+        explicit Guard(std::vector<DeferredChain>* v) : prev(g_deferred_chains) {
+            g_deferred_chains = v;
+        }
+        ~Guard() { g_deferred_chains = prev; }
+    };
+    std::vector<DeferredChain> deferred;
+    Guard guard(&deferred);
+    const int rc = rk_npu_rk3562_gemm_run_packed_device(plan, M, a, p->owned_b);
+    if (rc) return rc;
+    if (deferred.size() != 1) return RK_NPU_ERR_PARAM;
+    const DeferredChain& d = deferred[0];
+    if (d.count != 1 || d.body_words > capacity) {
+        *words = d.body_words;
+        return RK_NPU_ERR_NOMEM;
+    }
+    std::memcpy(out, d.body, d.body_words * sizeof(uint64_t));
+    *words = d.body_words;
+    return RK_NPU_OK;
+}
+
 extern "C" int rk_npu_rk3562_gemm_plan_run_device_a(
     rk_npu_rk3562_gemm_plan* plan, int M, const rk_npu_mem* a) {
     if (!plan || !plan->impl || !a) return RK_NPU_ERR_PARAM;
