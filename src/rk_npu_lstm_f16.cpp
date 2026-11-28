@@ -81,6 +81,7 @@ struct rk_npu_lstm_f16 {
     rk_npu_lstm_f16_config cfg{};
     int dirs = 1;
     bool batched = false;
+    bool fused_s1 = false;
     rk_npu_iommu_domain* domain = nullptr;
 
     std::vector<uint16_t> w_in;   /* [D][I][4H] */
@@ -90,11 +91,16 @@ struct rk_npu_lstm_f16 {
 #ifdef RK_NPU_SOC_RK3562
     std::vector<rk_npu_rk3562_gemm_plan*> in_plan;
     std::vector<rk_npu_rk3562_gemm_plan*> rec_plan;
+    std::vector<rk_npu_rk3562_gemm_plan*> s1_plan;
+    std::vector<uint16_t> a_s1;  /* [D][B][I+H] */
 #else
     std::vector<MmSlot> in_slot;
     std::vector<MmSlot> rec_slot;
-    std::vector<float> x32;  /* [D][S*B][I] */
+    std::vector<MmSlot> s1_slot;
+    std::vector<float> x32;      /* [D][S*B][I] */
+    std::vector<float> a_s1_32;  /* [D][B][I+H] */
 #endif
+    std::vector<uint16_t> w_s1;      /* [D][I+H][4H] */
 
     std::vector<uint16_t> x16;  /* [D][S*B][I]  */
     std::vector<float> xproj;   /* [D][S*B][4H] */
@@ -162,31 +168,66 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
             }
         }
 
+        l->fused_s1 = (S == 1);
 #ifdef RK_NPU_SOC_RK3562
-        for (int d = 0; d < l->dirs; ++d) {
-            if (l->batched && d > 0) break;  /* one batched plan covers both */
-            l->in_plan[d] = make_plan(domain, S * Bt, int(H4), I, l->batched ? 1 : 0);
-            if (!l->in_plan[d]) throw std::bad_alloc();
-            if (!l->batched &&
-                rk_npu_rk3562_gemm_plan_pack_b(l->in_plan[d], l->w_in.data() + size_t(d) * I * H4))
-                throw std::bad_alloc();
-            l->rec_plan[d] = make_plan(domain, Bt, int(H4), H, l->batched ? 1 : 0);
-            if (!l->rec_plan[d]) throw std::bad_alloc();
-            if (!l->batched &&
-                rk_npu_rk3562_gemm_plan_pack_b(l->rec_plan[d], l->w_rec.data() + size_t(d) * H * H4))
-                throw std::bad_alloc();
+        if (l->fused_s1) {
+            l->w_s1.resize(D * size_t(I + H) * H4);
+            l->a_s1.resize(D * Bt * size_t(I + H));
+            l->s1_plan.assign(D, nullptr);
+            for (int d = 0; d < l->dirs; ++d) {
+                std::memcpy(l->w_s1.data() + size_t(d) * (I + H) * H4,
+                            l->w_in.data() + size_t(d) * I * H4, size_t(I) * H4 * 2);
+                std::memcpy(l->w_s1.data() + size_t(d) * (I + H) * H4 + size_t(I) * H4,
+                            l->w_rec.data() + size_t(d) * H * H4, size_t(H) * H4 * 2);
+                l->s1_plan[d] = make_plan(domain, Bt, int(H4), I + H);
+                if (!l->s1_plan[d] ||
+                    rk_npu_rk3562_gemm_plan_pack_b(
+                        l->s1_plan[d], l->w_s1.data() + size_t(d) * (I + H) * H4))
+                    throw std::bad_alloc();
+            }
+        } else {
+            for (int d = 0; d < l->dirs; ++d) {
+                if (l->batched && d > 0) break;  /* one batched plan covers both */
+                l->in_plan[d] = make_plan(domain, S * Bt, int(H4), I, l->batched ? 1 : 0);
+                if (!l->in_plan[d]) throw std::bad_alloc();
+                if (!l->batched &&
+                    rk_npu_rk3562_gemm_plan_pack_b(l->in_plan[d],
+                                                   l->w_in.data() + size_t(d) * I * H4))
+                    throw std::bad_alloc();
+                l->rec_plan[d] = make_plan(domain, Bt, int(H4), H, l->batched ? 1 : 0);
+                if (!l->rec_plan[d]) throw std::bad_alloc();
+                if (!l->batched &&
+                    rk_npu_rk3562_gemm_plan_pack_b(l->rec_plan[d],
+                                                   l->w_rec.data() + size_t(d) * H * H4))
+                    throw std::bad_alloc();
+            }
         }
         l->x16.resize(D * size_t(S) * Bt * I);
         l->h16.resize(D * Bt * H);
 #else
         l->x32.resize(D * size_t(S) * Bt * I);
-        for (int d = 0; d < l->dirs; ++d) {
-            if (!make_slot(domain, S * Bt, int(H4), I,
-                           l->w_in.data() + size_t(d) * I * H4, l->in_slot[d]))
-                throw std::bad_alloc();
-            if (!make_slot(domain, Bt, int(H4), H,
-                           l->w_rec.data() + size_t(d) * H * H4, l->rec_slot[d]))
-                throw std::bad_alloc();
+        if (l->fused_s1) {
+            l->w_s1.resize(D * size_t(I + H) * H4);
+            l->a_s1_32.resize(D * Bt * size_t(I + H));
+            l->s1_slot.resize(D);
+            for (int d = 0; d < l->dirs; ++d) {
+                std::memcpy(l->w_s1.data() + size_t(d) * (I + H) * H4,
+                            l->w_in.data() + size_t(d) * I * H4, size_t(I) * H4 * 2);
+                std::memcpy(l->w_s1.data() + size_t(d) * (I + H) * H4 + size_t(I) * H4,
+                            l->w_rec.data() + size_t(d) * H * H4, size_t(H) * H4 * 2);
+                if (!make_slot(domain, Bt, int(H4), I + H,
+                               l->w_s1.data() + size_t(d) * (I + H) * H4, l->s1_slot[d]))
+                    throw std::bad_alloc();
+            }
+        } else {
+            for (int d = 0; d < l->dirs; ++d) {
+                if (!make_slot(domain, S * Bt, int(H4), I,
+                               l->w_in.data() + size_t(d) * I * H4, l->in_slot[d]))
+                    throw std::bad_alloc();
+                if (!make_slot(domain, Bt, int(H4), H,
+                               l->w_rec.data() + size_t(d) * H * H4, l->rec_slot[d]))
+                    throw std::bad_alloc();
+            }
         }
         l->x16.resize(D * size_t(S) * Bt * I);
 #endif
@@ -213,6 +254,63 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
     const size_t D = size_t(l->dirs);
     const bool bidir = l->cfg.direction == RK_NPU_LSTM_BIDIRECTIONAL;
     const bool reverse_only = l->cfg.direction == RK_NPU_LSTM_REVERSE;
+
+    if (l->fused_s1) {
+        /* S=1: [X0, h0] @ [W^T; R^T] is one GEMM, so the input and recurrent
+         * projections share a single submit. */
+        std::vector<float> h(D * Bt * H), c(D * Bt * H);
+        for (int d = 0; d < l->dirs; ++d)
+            for (int b = 0; b < Bt; ++b)
+                for (int j = 0; j < H; ++j) {
+                    const size_t idx = (size_t(d) * Bt + b) * H + j;
+                    h[idx] = h0 ? h0[idx] : 0.0f;
+                    c[idx] = c0 ? c0[idx] : 0.0f;
+                }
+        std::vector<float> gates(size_t(Bt) * H4);
+        for (int d = 0; d < l->dirs; ++d) {
+#ifdef RK_NPU_SOC_RK3562
+            uint16_t* a = l->a_s1.data() + size_t(d) * Bt * (I + H);
+            for (int b = 0; b < Bt; ++b) {
+                std::memcpy(a + size_t(b) * (I + H), X + size_t(b) * I, size_t(I) * 2);
+                for (int j = 0; j < H; ++j)
+                    a[size_t(b) * (I + H) + I + j] =
+                        float_to_half(h[(size_t(d) * Bt + b) * H + j]);
+            }
+            int rc = rk_npu_rk3562_gemm_plan_run(l->s1_plan[d], Bt, a, gates.data());
+            if (rc) return rc;
+#else
+            float* a = l->a_s1_32.data() + size_t(d) * Bt * (I + H);
+            for (int b = 0; b < Bt; ++b) {
+                for (int i = 0; i < I; ++i)
+                    a[size_t(b) * (I + H) + i] = half_to_float(X[size_t(b) * I + i]);
+                for (int j = 0; j < H; ++j)
+                    a[size_t(b) * (I + H) + I + j] = h[(size_t(d) * Bt + b) * H + j];
+            }
+            int rc = rk_npu_mm_run_packed_b_f32(l->s1_slot[d].ws, a, l->s1_slot[d].packed_b,
+                                                nullptr, gates.data(), Bt);
+            if (rc) return rc;
+#endif
+            const float* bd = l->bias.data() + size_t(d) * H4;
+            for (int b = 0; b < Bt; ++b) {
+                const float* g = gates.data() + size_t(b) * H4;
+                float* cp = c.data() + (size_t(d) * Bt + b) * H;
+                float* hp = h.data() + (size_t(d) * Bt + b) * H;
+                for (int j = 0; j < H; ++j) {
+                    const float gi = sigmoidf(g[j] + bd[j]);
+                    const float go = sigmoidf(g[H + j] + bd[H + j]);
+                    const float gf = sigmoidf(g[2 * H + j] + bd[2 * H + j]);
+                    const float gg = fast_tanhf(g[3 * H + j] + bd[3 * H + j]);
+                    const float cc = gf * cp[j] + gi * gg;
+                    cp[j] = cc;
+                    hp[j] = go * fast_tanhf(cc);
+                }
+                if (Y) std::memcpy(Y + (size_t(d) * Bt + b) * H, hp, size_t(H) * sizeof(float));
+            }
+        }
+        if (Yh) std::memcpy(Yh, h.data(), D * Bt * H * sizeof(float));
+        if (Yc) std::memcpy(Yc, c.data(), D * Bt * H * sizeof(float));
+        return RK_NPU_OK;
+    }
 
     const double ti = now_ms();
     /* Arrange each direction's sequence in processing order. */
@@ -361,9 +459,12 @@ extern "C" void rk_npu_lstm_f16_free(rk_npu_lstm_f16* l) {
         if (p) rk_npu_rk3562_gemm_plan_free(p);
     for (auto* p : l->rec_plan)
         if (p) rk_npu_rk3562_gemm_plan_free(p);
+    for (auto* p : l->s1_plan)
+        if (p) rk_npu_rk3562_gemm_plan_free(p);
 #else
     for (auto& s : l->in_slot) free_slot(s);
     for (auto& s : l->rec_slot) free_slot(s);
+    for (auto& s : l->s1_slot) free_slot(s);
 #endif
     delete l;
 }

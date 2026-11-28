@@ -154,6 +154,7 @@ int main(int argc, char** argv) {
 
     const Case cases[] = {
         {"forward_s1", 1, 6, 40, 40, RK_NPU_LSTM_FORWARD},
+        {"bidi_s1", 1, 2, 24, 16, RK_NPU_LSTM_BIDIRECTIONAL},
         {"bidi_s6", 6, 1, 40, 32, RK_NPU_LSTM_BIDIRECTIONAL},
         {"reverse_s4", 4, 2, 24, 16, RK_NPU_LSTM_REVERSE},
         {"bidi_s6_b2", 6, 2, 32, 24, RK_NPU_LSTM_BIDIRECTIONAL},

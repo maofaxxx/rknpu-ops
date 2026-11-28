@@ -190,7 +190,9 @@ and the state update run on the CPU in FP32.  Weights use the ONNX layout
 caller supplies FP16 bit patterns for `W`/`R`.  Forward, reverse and
 bidirectional cells are supported, with optional initial `h0`/`c0`.  A
 bidirectional cell batches both directions into one plan submission on RK3562.
-`rk_npu_lstm_f16_reset_stats` / `rk_npu_lstm_f16_get_stats` expose the input
+For a single-step cell (`S=1`) the input and recurrent projections are fused
+into one GEMM by concatenating `[X0, h0]` and `[W^T; R^T]`, reducing two
+submits to one.  `rk_npu_lstm_f16_reset_stats` / `rk_npu_lstm_f16_get_stats` expose the input
 projection, recurrent projection and gate time separately for profiling.
 
 The gate path uses a 1024-entry tanh table with linear interpolation
