@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -22,6 +23,11 @@ namespace {
 
 inline float sigmoidf(float x) { return rknpu2_matmul_open::fastmath::sigmoid_approx(x); }
 inline float fast_tanhf(float x) { return rknpu2_matmul_open::fastmath::tanh_approx(x); }
+
+double now_ms() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
 
 #ifdef RK_NPU_SOC_RK3562
 rk_npu_rk3562_gemm_plan* make_plan(rk_npu_iommu_domain* domain, int M, int N, int K,
@@ -98,6 +104,7 @@ struct rk_npu_lstm_f16 {
     std::vector<float> c;       /* [D][B][H]    */
     std::vector<float> hn;      /* [D][B][H]    */
     std::vector<float> cn;      /* [D][B][H]    */
+    rk_npu_lstm_f16_stats stats{};
 };
 
 extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
@@ -207,6 +214,7 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
     const bool bidir = l->cfg.direction == RK_NPU_LSTM_BIDIRECTIONAL;
     const bool reverse_only = l->cfg.direction == RK_NPU_LSTM_REVERSE;
 
+    const double ti = now_ms();
     /* Arrange each direction's sequence in processing order. */
     for (int d = 0; d < l->dirs; ++d) {
         const bool rev = reverse_only || (bidir && d == 1);
@@ -248,6 +256,8 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
         if (rc) return rc;
     }
 #endif
+    l->stats.input_gemm_ms += now_ms() - ti;
+    l->stats.input_gemm_calls += l->batched ? 1 : l->dirs;
 
     for (int d = 0; d < l->dirs; ++d) {
         for (int b = 0; b < Bt; ++b) {
@@ -262,6 +272,7 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
     float* hn = l->hn.data();
     float* cn = l->cn.data();
     for (int s = 0; s < S; ++s) {
+        const double tr = now_ms();
 #ifdef RK_NPU_SOC_RK3562
         for (int d = 0; d < l->dirs; ++d) {
             uint16_t* hd = l->h16.data() + size_t(d) * Bt * H;
@@ -293,7 +304,10 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
             if (rc) return rc;
         }
 #endif
+        l->stats.recurrent_gemm_ms += now_ms() - tr;
+        l->stats.recurrent_gemm_calls += l->batched ? 1 : l->dirs;
 
+        const double tg = now_ms();
         for (int d = 0; d < l->dirs; ++d) {
             const bool rev = reverse_only || (bidir && d == 1);
             const int t = rev ? S - 1 - s : s;
@@ -319,6 +333,7 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
                 }
             }
         }
+        l->stats.gate_ms += now_ms() - tg;
         l->h.swap(l->hn);
         l->c.swap(l->cn);
         hn = l->hn.data();
@@ -328,6 +343,15 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
     if (Yh) std::memcpy(Yh, l->h.data(), D * Bt * H * sizeof(float));
     if (Yc) std::memcpy(Yc, l->c.data(), D * Bt * H * sizeof(float));
     return RK_NPU_OK;
+}
+
+extern "C" void rk_npu_lstm_f16_reset_stats(rk_npu_lstm_f16* l) {
+    if (l) l->stats = rk_npu_lstm_f16_stats{};
+}
+
+extern "C" void rk_npu_lstm_f16_get_stats(const rk_npu_lstm_f16* l,
+                                          rk_npu_lstm_f16_stats* stats) {
+    if (l && stats) *stats = l->stats;
 }
 
 extern "C" void rk_npu_lstm_f16_free(rk_npu_lstm_f16* l) {

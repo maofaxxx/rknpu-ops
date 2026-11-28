@@ -46,6 +46,17 @@ typedef struct {
 
 typedef struct rk_npu_lstm_f16 rk_npu_lstm_f16;
 
+typedef struct {
+    double input_gemm_ms;
+    double recurrent_gemm_ms;
+    double gate_ms;
+    int input_gemm_calls;
+    int recurrent_gemm_calls;
+} rk_npu_lstm_f16_stats;
+
+void rk_npu_lstm_f16_reset_stats(rk_npu_lstm_f16* lstm);
+void rk_npu_lstm_f16_get_stats(const rk_npu_lstm_f16* lstm, rk_npu_lstm_f16_stats* stats);
+
 /* Build a workspace and upload/transpose the weights.  W and R are the ONNX
  * fp16 matrices; B may be NULL.  Returns NULL on invalid parameters or an NPU
  * setup failure. */
