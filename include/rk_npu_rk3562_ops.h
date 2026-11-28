@@ -52,6 +52,15 @@ int rk_npu_rk3562_sigmoid_f16_device(
     rk_npu_iommu_domain* domain, int count, const rk_npu_mem* a,
     const rk_npu_mem* c);
 
+/* Cached form: create builds the 14-task chain for fixed a/c buffers; run only
+ * submits it.  Use this for per-step LSTM gate activation. */
+typedef struct rk_npu_rk3562_sigmoid_op rk_npu_rk3562_sigmoid_op;
+rk_npu_rk3562_sigmoid_op* rk_npu_rk3562_sigmoid_op_create(
+    rk_npu_iommu_domain* domain, int count, const rk_npu_mem* a,
+    const rk_npu_mem* c);
+int rk_npu_rk3562_sigmoid_op_run(rk_npu_rk3562_sigmoid_op* op);
+void rk_npu_rk3562_sigmoid_op_free(rk_npu_rk3562_sigmoid_op* op);
+
 /* SiLU: x / (1 + exp(-x)); SwiGLU: silu(gate) * up with [rows, 2*width]
  * gate columns followed by up columns. */
 int rk_npu_rk3562_silu_f16(rk_npu_iommu_domain* domain, int count,

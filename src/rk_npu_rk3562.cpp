@@ -2027,7 +2027,7 @@ extern "C" const rk_npu_mem* rk_npu_rk3562_gemm_plan_output_mem(
     const rk_npu_rk3562_gemm_plan* plan) {
     if (!plan || !plan->impl) return nullptr;
     const auto* p = static_cast<const PlanImpl*>(plan->impl);
-    return p->buffers.wide ? &p->buffers.c : nullptr;
+    return (p->buffers.wide || p->half_output) ? &p->buffers.c : nullptr;
 }
 
 extern "C" const rk_npu_mem* rk_npu_rk3562_gemm_plan_b_mem(

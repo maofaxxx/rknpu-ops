@@ -154,6 +154,19 @@ int main(int argc, char** argv) {
     }
     std::printf("\n");
 
+    std::printf("=== negative table ===\n");
+    {
+        uint16_t neg_tab[2 * 513];
+        for (int i = 0; i < 2 * 513; ++i) neg_tab[i] = uint16_t(int16_t(-16384));
+        for (int i = 0; i < 512; ++i) ah[i] = 0;
+        rk_npu_mem_sync(ctx, &a, RK_NPU_SYNC_TO_DEVICE);
+        const int rn = rk_npu_rk3562_lut_table_f16_device(
+            dom, 16, 32, neg_tab, 32640, float_to_half(2040.f), &a, &c);
+        rk_npu_mem_sync(ctx, &c, RK_NPU_SYNC_FROM_DEVICE);
+        std::printf("rc=%d out0=%g out1=%g\n", rn,
+                    half_to_float(ch[0]), half_to_float(ch[1]));
+    }
+
     rk_npu_mem_free(ctx, &a);
     rk_npu_mem_free(ctx, &c);
     rk_npu_mem_free(ctx, &c2);

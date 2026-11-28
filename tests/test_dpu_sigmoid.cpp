@@ -41,7 +41,8 @@ int main(int argc, char** argv) {
     }
     rk_npu_mem_sync(ctx, &a, RK_NPU_SYNC_TO_DEVICE);
     rk_npu_mem_sync(ctx, &c, RK_NPU_SYNC_TO_DEVICE);
-    int rc = rk_npu_rk3562_sigmoid_f16_device(dom, 512, &a, &c);
+    auto* op = rk_npu_rk3562_sigmoid_op_create(dom, 512, &a, &c);
+    int rc = op ? rk_npu_rk3562_sigmoid_op_run(op) : RK_NPU_ERR_NOMEM;
     rk_npu_mem_sync(ctx, &c, RK_NPU_SYNC_FROM_DEVICE);
     double e2 = 0, r2 = 0;
     float worst = 0;
@@ -57,6 +58,23 @@ int main(int argc, char** argv) {
                 half_to_float(ch[191]), half_to_float(ch[223]),
                 half_to_float(ch[255]), half_to_float(ch[287]),
                 half_to_float(ch[319]));
+
+    if (op) {
+        for (int i = 0; i < 10; ++i) rk_npu_rk3562_sigmoid_op_run(op);
+        const int loops = 200;
+        double t0 = now_ms();
+        for (int i = 0; i < loops; ++i) rk_npu_rk3562_sigmoid_op_run(op);
+        const double submit_ms = (now_ms() - t0) / loops;
+        t0 = now_ms();
+        for (int i = 0; i < loops; ++i) {
+            rk_npu_rk3562_sigmoid_op_run(op);
+            rk_npu_mem_sync(ctx, &c, RK_NPU_SYNC_FROM_DEVICE);
+        }
+        const double sync_ms = (now_ms() - t0) / loops;
+        std::printf("dpu sigmoid cached: submit %.3f ms  submit+sync %.3f ms\n",
+                    submit_ms, sync_ms);
+        rk_npu_rk3562_sigmoid_op_free(op);
+    }
 
     rk_npu_mem_free(ctx, &a);
     rk_npu_mem_free(ctx, &c);
