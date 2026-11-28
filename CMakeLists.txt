@@ -194,6 +194,8 @@ add_executable(bench_llm_moe tests/bench_llm_moe.cpp)
 target_link_libraries(bench_llm_moe PRIVATE rk_npu_matmul)
 add_executable(bench_lstm_step tests/bench_lstm_step.cpp)
 target_link_libraries(bench_lstm_step PRIVATE rk_npu_matmul)
+add_executable(probe_lut tests/probe_lut.cpp)
+target_link_libraries(probe_lut PRIVATE rk_npu_matmul)
 
 if(RK_NPU_SOC STREQUAL "rk3562")
   add_executable(test_rk3562_i8 tests/test_rk3562_i8.cpp)

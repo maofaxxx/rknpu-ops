@@ -38,6 +38,14 @@ int rk_npu_rk3562_lut_exp_f16_device(rk_npu_iommu_domain* domain, int rows,
                                     int cols, const rk_npu_mem* a,
                                     const rk_npu_mem* c);
 
+/* Experimental DPU LUT with a caller-supplied 2x513 FP16 table.  table entries
+ * are stored verbatim (use float_to_half for a direct activation value).
+ * offset/scale override the 0x4110/0x4068 input-affine words; pass 0/0 for the
+ * default exp mapping.  Shapes are the same as lut_exp. */
+int rk_npu_rk3562_lut_table_f16_device(
+    rk_npu_iommu_domain* domain, int rows, int cols, const uint16_t* table,
+    int32_t offset, uint16_t scale, const rk_npu_mem* a, const rk_npu_mem* c);
+
 /* SiLU: x / (1 + exp(-x)); SwiGLU: silu(gate) * up with [rows, 2*width]
  * gate columns followed by up columns. */
 int rk_npu_rk3562_silu_f16(rk_npu_iommu_domain* domain, int count,

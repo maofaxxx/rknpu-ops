@@ -165,22 +165,30 @@ static void emit_lut_tile(uint64_t* w, int rows, int cols, uint64_t in, uint64_t
     w[81] = E(T_CORE, 0x802c, 0xffffffff);
 }
 
-int prepare_lut_exp(ElementwiseBuffers& buffers, int rows, int cols, uint64_t input,
-                    uint64_t output, const rk_npu_ctx* ctx, rk_npu_mem* task_mem) {
+int prepare_lut_table(ElementwiseBuffers& buffers, int rows, int cols, uint64_t input,
+                      uint64_t output, const uint16_t* table, int32_t offset,
+                      uint16_t scale, const rk_npu_ctx* ctx, rk_npu_mem* task_mem) {
     auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
     for (size_t i = 0; i < 82; ++i) {
         const auto& c = kLutExpConfig[i];
         uint64_t val = c[2];
         if (c[0] == 0x1001 && c[1] == 0x4018) val = uint32_t(output);
         if (c[0] == 0x2001 && c[1] == 0x5018) val = uint32_t(input);
+        if (table && c[0] == 0x1001 && c[1] == 0x4110) val = uint32_t(offset);
+        if (table && c[0] == 0x1001 && c[1] == 0x4068) val = uint32_t(scale) << 16;
         words[i] = E(c[0], c[1], val);
     }
     for (int bank = 0; bank < 2; ++bank) {
         words[82 + bank * 514] = E(T_DPU, 0x4100, unsigned(2 | bank) << 16);
         for (int i = 0; i < 513; ++i) {
-            /* carrier exponential round(32640*exp(x))+16 over [-16, 0]. */
-            const double x = -16. + bank * 8. + std::min(i, 510) * (8. / 510.);
-            const unsigned code = unsigned(int(std::nearbyint(std::exp(x) * 32640.)) + 16);
+            unsigned code;
+            if (table) {
+                code = table[size_t(bank) * 513 + i];
+            } else {
+                /* carrier exponential round(32640*exp(x))+16 over [-16, 0]. */
+                const double x = -16. + bank * 8. + std::min(i, 510) * (8. / 510.);
+                code = unsigned(int(std::nearbyint(std::exp(x) * 32640.)) + 16);
+            }
             words[83 + bank * 514 + i] = E(T_DPU, 0x4104, code);
         }
     }
@@ -425,9 +433,9 @@ extern "C" int rk_npu_rk3562_scale_f16(
     return RK_NPU_OK;
 }
 
-extern "C" int rk_npu_rk3562_lut_exp_f16_device(
-    rk_npu_iommu_domain* domain, int rows, int cols, const rk_npu_mem* a,
-    const rk_npu_mem* c) try {
+static int lut_device_run(rk_npu_iommu_domain* domain, int rows, int cols,
+                          const rk_npu_mem* a, const rk_npu_mem* c,
+                          const uint16_t* table, int32_t offset, uint16_t scale) try {
     if (!domain || !a || !c ||
         !((rows == 16 && cols == 32) || (rows == 3584 && cols == 128)))
         return RK_NPU_ERR_PARAM;
@@ -446,8 +454,8 @@ extern "C" int rk_npu_rk3562_lut_exp_f16_device(
     step = rk_npu_mem_alloc(domain, 2 * sizeof(rknpu_task),
                             RK_NPU_MEM_KERNEL_MAPPING, &buffers.task);
     if (step) { std::fprintf(stderr, "lut task alloc rc=%d\n", step); return RK_NPU_ERR_NOMEM; }
-    const int prepared = prepare_lut_exp(buffers, rows, cols, a->dma_addr, c->dma_addr,
-                                         domain->ctx, &buffers.task);
+    const int prepared = prepare_lut_table(buffers, rows, cols, a->dma_addr, c->dma_addr,
+                                           table, offset, scale, domain->ctx, &buffers.task);
     if (prepared) { std::fprintf(stderr, "lut prepare rc=%d\n", prepared); return prepared; }
     rknpu_submit job{};
     job.flags = RKNPU_JOB_PC;
@@ -463,6 +471,19 @@ extern "C" int rk_npu_rk3562_lut_exp_f16_device(
     return RK_NPU_OK;
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" int rk_npu_rk3562_lut_exp_f16_device(
+    rk_npu_iommu_domain* domain, int rows, int cols, const rk_npu_mem* a,
+    const rk_npu_mem* c) {
+    return lut_device_run(domain, rows, cols, a, c, nullptr, 0, 0);
+}
+
+extern "C" int rk_npu_rk3562_lut_table_f16_device(
+    rk_npu_iommu_domain* domain, int rows, int cols, const uint16_t* table,
+    int32_t offset, uint16_t scale, const rk_npu_mem* a, const rk_npu_mem* c) {
+    if (!table) return RK_NPU_ERR_PARAM;
+    return lut_device_run(domain, rows, cols, a, c, table, offset, scale);
 }
 
 extern "C" int rk_npu_rk3562_silu_f16(
