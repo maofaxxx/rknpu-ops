@@ -129,6 +129,7 @@ Runtime settings are described in [ENV.md](ENV.md) and the operator guides.
 | ONNX-style LSTM | [rk_npu_lstm_f16.h](include/rk_npu_lstm_f16.h) | RK3562/RK3588; forward/reverse/bidirectional, GEMM-based |
 | Fused 1×1 Conv | [rk_npu_conv1x1_f16.h](include/rk_npu_conv1x1_f16.h) | BN folded into weights, bias + ReLU/Sigmoid/PRelu |
 | Fused GEMM epilogue | [rk_npu_gemm_epilogue_f16.h](include/rk_npu_gemm_epilogue_f16.h) | bias + ReLU/Sigmoid/PRelu/GELU |
+| FP16 multi-GEMM chain | [rk_npu_rk3562.h](include/rk_npu_rk3562.h) | reusable workspace, one submit for several GEMMs |
 
 See [API and implementation notes](docs/API.md) for ownership, layouts, tuning,
 compression, execution examples and detailed limits. Experimental private W4
@@ -223,6 +224,26 @@ the operation is model-independent and works for any M/N/K.  RK3562 uses the
 resident packed-B GEMM plan, RK3588 uses `rk_npu_mm` with a resident packed
 weight.  The board test covers `6×128×40 + GELU`, `64×160×80 + PRelu` and
 `1×1536×512 + Sigmoid`; all pass with `rel_rms` around `1e-6`.
+
+## FP16 multi-GEMM chain (experimental)
+
+`rk_npu_rk3562_f16_chain_ws_*` submits several independent FP16 GEMMs in one
+driver job.  Each item is a single M/N/K tile (`M <= 256`, `N <= 256`, K within
+the reduction tile).  `create` builds and caches each item's plan/register body
+plus one shared regcmd/task arena; `run` only packs A/B, submits once and
+collects C.  Pointers may change per run, shapes must match create.
+
+The one-shot `rk_npu_rk3562_f16_chain` is a correctness prototype; it rebuilds
+the arena on every call and is slower than separate submits for tiny GEMMs.
+The workspace is the fast path.  Board result for three different shapes
+(`6x128x40`, `64x160x80`, `2x40x20`):
+
+```
+workspace 0.163 ms   separate 2.736 ms   16.8x
+```
+
+This is the runtime building block for LLM QKV/MoE-style multi-GEMM dispatch
+and for a future cross-op task chain.
 
 ## Attention and KV cache
 

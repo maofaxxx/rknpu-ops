@@ -184,6 +184,8 @@ add_executable(test_conv1x1_f16 tests/test_conv1x1_f16.cpp)
 target_link_libraries(test_conv1x1_f16 PRIVATE rk_npu_matmul)
 add_executable(test_gemm_epilogue_f16 tests/test_gemm_epilogue_f16.cpp)
 target_link_libraries(test_gemm_epilogue_f16 PRIVATE rk_npu_matmul)
+add_executable(test_gemm_chain tests/test_gemm_chain.cpp)
+target_link_libraries(test_gemm_chain PRIVATE rk_npu_matmul)
 
 if(RK_NPU_SOC STREQUAL "rk3562")
   add_executable(test_rk3562_i8 tests/test_rk3562_i8.cpp)

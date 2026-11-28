@@ -43,6 +43,34 @@ int rk_npu_rk3562_f16f16f32(rk_npu_iommu_domain* domain, int M, int N, int K, in
 int rk_npu_rk3562_f16f16f32_tb(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                               const uint16_t* A, const uint16_t* B, float* C);
 
+/* Experimental single-submit chain of independent FP16 GEMMs.
+ * Each item is C[M,N] = A[M,K] @ B[K,N] with A/B FP16 and C FP32.  Every item
+ * must fit one M/N/K tile (M <= 256, N <= 256, K within the selected reduction
+ * tile); otherwise the call returns RK_NPU_ERR_PARAM.  Bodies are copied into
+ * one regcmd arena and PC-linked, then all tasks are submitted once. */
+typedef struct {
+    int M, N, K;
+    const uint16_t* A;  /* [M][K] */
+    const uint16_t* B;  /* [K][N] */
+    float* C;           /* [M][N] */
+} rk_npu_rk3562_f16_chain_item;
+
+int rk_npu_rk3562_f16_chain(rk_npu_iommu_domain* domain,
+                            const rk_npu_rk3562_f16_chain_item* items, int count);
+
+/* Reusable chain workspace.  Create pre-builds each item's plan/body and the
+ * shared regcmd/task arena; run only packs A/B, submits once and collects C.
+ * Item shapes must match the create call; pointers may change per run. */
+typedef struct rk_npu_rk3562_f16_chain_ws rk_npu_rk3562_f16_chain_ws;
+
+rk_npu_rk3562_f16_chain_ws* rk_npu_rk3562_f16_chain_ws_create(
+    rk_npu_iommu_domain* domain, const rk_npu_rk3562_f16_chain_item* items,
+    int count);
+int rk_npu_rk3562_f16_chain_ws_run(
+    rk_npu_rk3562_f16_chain_ws* ws, const rk_npu_rk3562_f16_chain_item* items,
+    int count);
+void rk_npu_rk3562_f16_chain_ws_free(rk_npu_rk3562_f16_chain_ws* ws);
+
 
 /* Batch-major BF16 bit patterns, native BF16 NPU products. Partial K tiles
  * are accumulated in FP32 on CPU. BF16 output rounds once after accumulation.

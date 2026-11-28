@@ -647,6 +647,18 @@ int sync_prefix(rk_npu_ctx* ctx, const rk_npu_mem& memory, size_t bytes, rk_npu_
     return result == RK_NPU_OK ? rk_npu_mem_sync(ctx, &view, direction) : result;
 }
 
+struct DeferredChain {
+    const uint64_t* body;
+    size_t body_words;
+    size_t stride;
+    size_t count;
+};
+
+/* When set, submit_chain packs and synchronizes a plan but records its body
+ * pointers instead of submitting.  The chain API below copies the bodies into
+ * one regcmd arena and PC-links them. */
+thread_local std::vector<DeferredChain>* g_deferred_chains = nullptr;
+
 int submit_chain(TileBuffers& buffers, size_t count, bool sync_output = true,
                  bool sync_input = true) {
     const size_t stride = buffers.command_stride;
@@ -678,6 +690,10 @@ int submit_chain(TileBuffers& buffers, size_t count, bool sync_output = true,
     }
     rc = sync_prefix(buffers.ctx, buffers.commands, (prefix + count * stride) * sizeof(uint64_t), RK_NPU_SYNC_TO_DEVICE);
     if (rc != RK_NPU_OK) return rc;
+    if (g_deferred_chains) {
+        g_deferred_chains->push_back({words, body_words, stride, count});
+        return RK_NPU_OK;
+    }
     rc = rknpu2_matmul_open::detail::do_submit(buffers.ctx->fd, buffers.task.obj_addr, int(count) + int(buffers.gelu), 0, 6000, !buffers.gelu);
     if (rc != RK_NPU_OK) return rc;
     if (!sync_output) return RK_NPU_OK;
@@ -1145,6 +1161,249 @@ extern "C" int rk_npu_rk3562_f16f16f32_tb(
         [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
         RK_NPU_FUSE_NONE, nullptr, nullptr, /*transpose_b=*/true, nullptr, nullptr,
         0, tm, tn);
+}
+
+extern "C" int rk_npu_rk3562_f16_chain(
+    rk_npu_iommu_domain* domain, const rk_npu_rk3562_f16_chain_item* items, int count) {
+    if (!domain || !domain->ctx || domain->id != 0 || !items || count <= 0)
+        return RK_NPU_ERR_PARAM;
+
+    struct Scratch {
+        std::unique_ptr<TileBuffers> tb;
+        int M, N, K;
+        float* C;
+    };
+    struct Guard {
+        std::vector<DeferredChain>* prev;
+        explicit Guard(std::vector<DeferredChain>* p) : prev(g_deferred_chains) {
+            g_deferred_chains = p;
+        }
+        ~Guard() { g_deferred_chains = prev; }
+    };
+
+    std::vector<Scratch> scratch;
+    std::vector<DeferredChain> deferred;
+    Guard guard(&deferred);
+    try {
+        for (int i = 0; i < count; ++i) {
+            const auto& it = items[i];
+            if (it.M <= 0 || it.N <= 0 || it.K <= 0 || !it.A || !it.B || !it.C)
+                return RK_NPU_ERR_PARAM;
+            const size_t tm = std::max<size_t>(16, std::min<size_t>(256, (size_t(it.M) + 15) / 16 * 16));
+            const size_t tn = std::max<size_t>(8, std::min<size_t>(256, (size_t(it.N) + 7) / 8 * 8));
+            std::unique_ptr<TileBuffers> tb(new TileBuffers{domain->ctx});
+            const size_t before = deferred.size();
+            const int rc = run_gemm<uint16_t, float>(
+                domain, it.M, it.N, it.K, 1, it.A, it.B, it.C,
+                [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+                RK_NPU_FUSE_NONE, nullptr, tb.get(), false, nullptr, nullptr,
+                0, tm, tn, false, 0, 0, 0, 0, 0, 0, false, /*copy_output=*/false,
+                nullptr);
+            if (rc) return rc;
+            if (deferred.size() != before + 1 || tb->tile_m < size_t(it.M) ||
+                tb->tile_n < size_t(it.N) || tb->tile_k < size_t(it.K))
+                return RK_NPU_ERR_PARAM;
+            scratch.push_back({std::move(tb), it.M, it.N, it.K, it.C});
+        }
+    } catch (const std::bad_alloc&) {
+        return RK_NPU_ERR_NOMEM;
+    }
+
+    std::vector<std::vector<uint64_t>> bodies;
+    std::vector<int> bases;
+    int qwords = 0;
+    for (const auto& d : deferred) {
+        for (size_t i = 0; i < d.count; ++i) {
+            const uint64_t* src = d.body + i * d.stride;
+            bodies.emplace_back(src, src + d.body_words);
+            bases.push_back(qwords);
+            qwords += int((d.body_words + 4 + 1) & ~size_t(1));
+        }
+    }
+    const size_t total = bodies.size();
+    if (!total) return RK_NPU_ERR_PARAM;
+
+    rk_npu_mem arena{};
+    rk_npu_mem task{};
+    int rc = rk_npu_mem_alloc(domain, size_t(qwords) * sizeof(uint64_t),
+                              RK_NPU_MEM_REGCMD_PAGED, &arena);
+    if (rc == RK_NPU_OK)
+        rc = rk_npu_mem_alloc(domain, total * sizeof(rknpu_task), RK_NPU_MEM_TASK_PAGED, &task);
+    if (rc == RK_NPU_OK) {
+        rknpu2_matmul_open::detail::write_chain(
+            static_cast<uint64_t*>(arena.vaddr), static_cast<rknpu_task*>(task.vaddr),
+            arena.dma_addr, bodies, bases, {0xdu, 0u, 0xdu});
+        rc = sync_prefix(domain->ctx, arena, size_t(qwords) * sizeof(uint64_t),
+                         RK_NPU_SYNC_TO_DEVICE);
+        if (rc == RK_NPU_OK)
+            rc = sync_prefix(domain->ctx, task, total * sizeof(rknpu_task),
+                             RK_NPU_SYNC_TO_DEVICE);
+    }
+    if (rc == RK_NPU_OK)
+        rc = rknpu2_matmul_open::detail::do_submit(
+            domain->ctx->fd, task.obj_addr, int(total), 0, 6000, true);
+    if (rc == RK_NPU_OK) {
+        for (auto& s : scratch) {
+            TileBuffers& tb = *s.tb;
+            rc = sync_prefix(domain->ctx, tb.c, tb.tile_m * tb.tile_n * sizeof(float),
+                             RK_NPU_SYNC_FROM_DEVICE);
+            if (rc != RK_NPU_OK) break;
+            const auto* src = static_cast<const float*>(tb.c.vaddr);
+            for (int row = 0; row < s.M; ++row)
+                std::memcpy(s.C + size_t(row) * s.N, src + size_t(row) * tb.tile_n,
+                            size_t(s.N) * sizeof(float));
+        }
+    }
+    if (task.handle) rk_npu_mem_free(domain->ctx, &task);
+    if (arena.handle) rk_npu_mem_free(domain->ctx, &arena);
+    return rc;
+}
+
+struct rk_npu_rk3562_f16_chain_ws {
+    rk_npu_iommu_domain* domain = nullptr;
+    std::vector<std::unique_ptr<TileBuffers>> tb;
+    std::vector<int> M, N, K;
+    rk_npu_mem arena{}, task{};
+    int total = 0;
+};
+
+extern "C" rk_npu_rk3562_f16_chain_ws* rk_npu_rk3562_f16_chain_ws_create(
+    rk_npu_iommu_domain* domain, const rk_npu_rk3562_f16_chain_item* items, int count) {
+    if (!domain || !domain->ctx || domain->id != 0 || !items || count <= 0)
+        return nullptr;
+    auto* ws = new (std::nothrow) rk_npu_rk3562_f16_chain_ws();
+    if (!ws) return nullptr;
+    ws->domain = domain;
+
+    struct Guard {
+        std::vector<DeferredChain>* prev;
+        explicit Guard(std::vector<DeferredChain>* p) : prev(g_deferred_chains) {
+            g_deferred_chains = p;
+        }
+        ~Guard() { g_deferred_chains = prev; }
+    };
+    std::vector<DeferredChain> deferred;
+    Guard guard(&deferred);
+    try {
+        for (int i = 0; i < count; ++i) {
+            const auto& it = items[i];
+            if (it.M <= 0 || it.N <= 0 || it.K <= 0 || !it.A || !it.B || !it.C) {
+                rk_npu_rk3562_f16_chain_ws_free(ws);
+                return nullptr;
+            }
+            const size_t tm = std::max<size_t>(16, std::min<size_t>(256, (size_t(it.M) + 15) / 16 * 16));
+            const size_t tn = std::max<size_t>(8, std::min<size_t>(256, (size_t(it.N) + 7) / 8 * 8));
+            std::unique_ptr<TileBuffers> tb(new TileBuffers{domain->ctx});
+            const size_t before = deferred.size();
+            const int rc = run_gemm<uint16_t, float>(
+                domain, it.M, it.N, it.K, 1, it.A, it.B, it.C,
+                [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+                RK_NPU_FUSE_NONE, nullptr, tb.get(), false, nullptr, nullptr,
+                0, tm, tn, false, 0, 0, 0, 0, 0, 0, false, /*copy_output=*/false,
+                nullptr);
+            if (rc || deferred.size() != before + 1 || tb->tile_m < size_t(it.M) ||
+                tb->tile_n < size_t(it.N) || tb->tile_k < size_t(it.K)) {
+                rk_npu_rk3562_f16_chain_ws_free(ws);
+                return nullptr;
+            }
+            ws->tb.push_back(std::move(tb));
+            ws->M.push_back(it.M);
+            ws->N.push_back(it.N);
+            ws->K.push_back(it.K);
+        }
+    } catch (const std::bad_alloc&) {
+        rk_npu_rk3562_f16_chain_ws_free(ws);
+        return nullptr;
+    }
+
+    std::vector<std::vector<uint64_t>> bodies;
+    std::vector<int> bases;
+    int qwords = 0;
+    for (const auto& d : deferred) {
+        for (size_t i = 0; i < d.count; ++i) {
+            const uint64_t* src = d.body + i * d.stride;
+            bodies.emplace_back(src, src + d.body_words);
+            bases.push_back(qwords);
+            qwords += int((d.body_words + 4 + 1) & ~size_t(1));
+        }
+    }
+    ws->total = int(bodies.size());
+    if (!ws->total) {
+        rk_npu_rk3562_f16_chain_ws_free(ws);
+        return nullptr;
+    }
+    int rc = rk_npu_mem_alloc(domain, size_t(qwords) * sizeof(uint64_t),
+                              RK_NPU_MEM_REGCMD_PAGED, &ws->arena);
+    if (rc == RK_NPU_OK)
+        rc = rk_npu_mem_alloc(domain, size_t(ws->total) * sizeof(rknpu_task),
+                              RK_NPU_MEM_TASK_PAGED, &ws->task);
+    if (rc == RK_NPU_OK) {
+        rknpu2_matmul_open::detail::write_chain(
+            static_cast<uint64_t*>(ws->arena.vaddr), static_cast<rknpu_task*>(ws->task.vaddr),
+            ws->arena.dma_addr, bodies, bases, {0xdu, 0u, 0xdu});
+        rc = sync_prefix(domain->ctx, ws->arena, size_t(qwords) * sizeof(uint64_t),
+                         RK_NPU_SYNC_TO_DEVICE);
+        if (rc == RK_NPU_OK)
+            rc = sync_prefix(domain->ctx, ws->task, size_t(ws->total) * sizeof(rknpu_task),
+                             RK_NPU_SYNC_TO_DEVICE);
+    }
+    if (rc != RK_NPU_OK) {
+        rk_npu_rk3562_f16_chain_ws_free(ws);
+        return nullptr;
+    }
+    return ws;
+}
+
+extern "C" int rk_npu_rk3562_f16_chain_ws_run(
+    rk_npu_rk3562_f16_chain_ws* ws, const rk_npu_rk3562_f16_chain_item* items,
+    int count) {
+    if (!ws || !items || count != int(ws->tb.size())) return RK_NPU_ERR_PARAM;
+    struct Guard {
+        std::vector<DeferredChain>* prev;
+        explicit Guard(std::vector<DeferredChain>* p) : prev(g_deferred_chains) {
+            g_deferred_chains = p;
+        }
+        ~Guard() { g_deferred_chains = prev; }
+    };
+    std::vector<DeferredChain> ignored;
+    Guard guard(&ignored);
+    for (int i = 0; i < count; ++i) {
+        const auto& it = items[i];
+        if (it.M != ws->M[size_t(i)] || it.N != ws->N[size_t(i)] ||
+            it.K != ws->K[size_t(i)] || !it.A || !it.B || !it.C)
+            return RK_NPU_ERR_PARAM;
+        const size_t tm = std::max<size_t>(16, std::min<size_t>(256, (size_t(it.M) + 15) / 16 * 16));
+        const size_t tn = std::max<size_t>(8, std::min<size_t>(256, (size_t(it.N) + 7) / 8 * 8));
+        const int rc = run_gemm<uint16_t, float>(
+            ws->domain, it.M, it.N, it.K, 1, it.A, it.B, it.C,
+            [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+            RK_NPU_FUSE_NONE, nullptr, ws->tb[size_t(i)].get(), false, nullptr, nullptr,
+            0, tm, tn, false, 0, 0, 0, 0, 0, 0, false, /*copy_output=*/false,
+            nullptr);
+        if (rc) return rc;
+    }
+    int rc = rknpu2_matmul_open::detail::do_submit(
+        ws->domain->ctx->fd, ws->task.obj_addr, ws->total, 0, 6000, true);
+    if (rc != RK_NPU_OK) return rc;
+    for (int i = 0; i < count; ++i) {
+        TileBuffers& tb = *ws->tb[size_t(i)];
+        rc = sync_prefix(ws->domain->ctx, tb.c, tb.tile_m * tb.tile_n * sizeof(float),
+                         RK_NPU_SYNC_FROM_DEVICE);
+        if (rc != RK_NPU_OK) return rc;
+        const auto* src = static_cast<const float*>(tb.c.vaddr);
+        for (int row = 0; row < items[i].M; ++row)
+            std::memcpy(items[i].C + size_t(row) * items[i].N,
+                        src + size_t(row) * tb.tile_n, size_t(items[i].N) * sizeof(float));
+    }
+    return RK_NPU_OK;
+}
+
+extern "C" void rk_npu_rk3562_f16_chain_ws_free(rk_npu_rk3562_f16_chain_ws* ws) {
+    if (!ws) return;
+    if (ws->task.handle) rk_npu_mem_free(ws->domain->ctx, &ws->task);
+    if (ws->arena.handle) rk_npu_mem_free(ws->domain->ctx, &ws->arena);
+    ws->tb.clear();
+    delete ws;
 }
 
 rk_npu_rk3562_packed_b* packed_b_create_impl(
