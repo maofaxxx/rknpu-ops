@@ -1,7 +1,7 @@
 /*
  * rk_npu_lstm_f16 - ONNX-style LSTM on the RK3562 open GEMM datapath
  * ==================================================================
- * The recurrent cell is decomposed into two matrix products per step:
+ * The recurrent cell is decomposed into matrix products per step:
  *
  *     gates_x[t] = X[t] @ W^T                    (one GEMM for all steps)
  *     gates_h[t] = H[t-1] @ R^T                  (one GEMM per step)
@@ -10,8 +10,16 @@
  *     C[t]       = f * C[t-1] + i * g
  *     H[t]       = o * tanh(C[t])
  *
- * Both projections run through rk_npu_rk3562_gemm_plan_* with resident packed
- * weights.  Gate arithmetic and the state update run on the CPU in FP32.
+ * Short sequences (S <= 8 and I+H within one reduction tile) fuse the two
+ * projections per step as [X[t], H[t-1]] @ [W^T; R^T], which removes the
+ * standalone input GEMM submit.  A bidirectional cell with S > 1 keeps the
+ * input projection for all steps and runs both directions' recurrent steps
+ * through a resident-B 2-item chain (one submit per step).
+ *
+ * Both paths keep packed weights on the NPU.  Gate arithmetic and the state
+ * update run on the CPU in FP32.  Setting RK_NPU_LSTM_CPU_REC=1 selects an
+ * opt-in hybrid: the input projection stays on the NPU but the tiny
+ * recurrent projection runs as a CPU FP32 GEMV.  The default is all-NPU.
  *
  * Weights and inputs use the ONNX layout and gate order (i, o, f, c):
  *     W[D][4H][I] fp16, R[D][4H][H] fp16, B[D][8H] fp32 (Wb then Rb)

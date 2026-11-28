@@ -184,23 +184,26 @@ middle values fail before Down submits.
 
 `rk_npu_lstm_f16` implements the ONNX LSTM equations on both SoCs.  RK3562 uses
 the resident packed-B GEMM plans; RK3588 uses the `rk_npu_mm` host-FP32 path
-with resident packed weights and optional fused FP32 bias.  The input projection is one GEMM over
-all timesteps; each recurrent step is one GEMM for `H @ R^T`; gate arithmetic
-and the state update run on the CPU in FP32.  Weights use the ONNX layout
+with resident packed weights and optional fused FP32 bias.  Short sequences
+(`S <= 8`, `I+H` within one reduction tile) fuse the input and recurrent
+projections per step as `[X[t], H[t-1]] @ [W^T; R^T]`; a bidirectional cell
+with `S > 1` keeps the all-step input GEMM and runs both directions'
+recurrent steps through a resident-B 2-item chain, one submit per step.  Gate
+arithmetic and the state update run on the CPU in FP32.  Weights use the ONNX layout
 `W[D][4H][I]`, `R[D][4H][H]`, `B[D][8H]` (gate order `i, o, f, c`), and the
 caller supplies FP16 bit patterns for `W`/`R`.  Forward, reverse and
-bidirectional cells are supported, with optional initial `h0`/`c0`.  A
-bidirectional cell batches both directions into one plan submission on RK3562.
-For a single-step cell (`S=1`) the input and recurrent projections are fused
-into one GEMM by concatenating `[X0, h0]` and `[W^T; R^T]`, reducing two
-submits to one.  `rk_npu_lstm_f16_reset_stats` / `rk_npu_lstm_f16_get_stats` expose the input
-projection, recurrent projection and gate time separately for profiling.
+bidirectional cells are supported, with optional initial `h0`/`c0`.
+`RK_NPU_LSTM_CPU_REC=1` selects an opt-in hybrid: the input projection stays on
+the NPU and the tiny recurrent projection runs as a CPU FP32 GEMV.  The default
+is all-NPU.  `rk_npu_lstm_f16_reset_stats` / `rk_npu_lstm_f16_get_stats` expose
+the input projection, recurrent projection and gate time separately for
+profiling.
 
 The gate path uses a 1024-entry tanh table with linear interpolation
 (`src/rk_npu_fast_math.h`), keeping `rel_rms` around `3–7e-5` against an FP32
 reference; the GEMM path itself is unchanged.  On RK3562, an `S=1, B=6, I=40,
-H=40` cell takes about 0.11 ms and an `S=6, B=1, I=40, H=32` bidirectional cell
-about 0.49 ms in the board test.
+H=40` cell takes about 0.06–0.09 ms; an `S=6, B=1, I=40, H=32` bidirectional
+cell takes about 0.40 ms by default and 0.18 ms with `RK_NPU_LSTM_CPU_REC=1`.
 
 ## Fused 1×1 convolution
 

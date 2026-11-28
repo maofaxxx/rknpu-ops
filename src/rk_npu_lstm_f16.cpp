@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <utility>
@@ -81,7 +82,8 @@ struct rk_npu_lstm_f16 {
     rk_npu_lstm_f16_config cfg{};
     int dirs = 1;
     bool batched = false;
-    bool fused_s1 = false;
+    bool fused = false;
+    bool cpu_rec = false;
     rk_npu_iommu_domain* domain = nullptr;
 
     std::vector<uint16_t> w_in;   /* [D][I][4H] */
@@ -92,6 +94,8 @@ struct rk_npu_lstm_f16 {
     std::vector<rk_npu_rk3562_gemm_plan*> in_plan;
     std::vector<rk_npu_rk3562_gemm_plan*> rec_plan;
     std::vector<rk_npu_rk3562_gemm_plan*> s1_plan;
+    rk_npu_rk3562_f16_chain_ws* rec_ws = nullptr;
+    rk_npu_rk3562_f16_chain_ws* in_ws = nullptr;
     std::vector<uint16_t> a_s1;  /* [D][B][I+H] */
 #else
     std::vector<MmSlot> in_slot;
@@ -101,6 +105,7 @@ struct rk_npu_lstm_f16 {
     std::vector<float> a_s1_32;  /* [D][B][I+H] */
 #endif
     std::vector<uint16_t> w_s1;      /* [D][I+H][4H] */
+    std::vector<float> w_rec_t;      /* [D][H][4H], opt-in CPU recurrent */
 
     std::vector<uint16_t> x16;  /* [D][S*B][I]  */
     std::vector<float> xproj;   /* [D][S*B][4H] */
@@ -168,9 +173,21 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
             }
         }
 
-        l->fused_s1 = (S == 1);
+        /* Step fusion saves a submit per layer when S is short.  A
+         * bidirectional S>1 cell would have to re-stage both directions'
+         * weights every step, so keep the precomputed-input path there. */
+        l->fused = (S <= 8) && (I + H <= 512) && !(l->dirs == 2 && S > 1);
+        /* Opt-in experiment: keep the input projection on the NPU but run the
+         * tiny per-step recurrent projection on the CPU.  The NPU submit
+         * floor (~30-50 us) dominates a B x 4H x H GEMM at these sizes. */
+        l->cpu_rec = std::getenv("RK_NPU_LSTM_CPU_REC") != nullptr;
+        if (l->cpu_rec) {
+            l->w_rec_t.resize(D * H4 * H);
+            for (size_t k = 0; k < l->w_rec_t.size(); ++k)
+                l->w_rec_t[k] = half_to_float(l->w_rec[k]);
+        }
 #ifdef RK_NPU_SOC_RK3562
-        if (l->fused_s1) {
+        if (l->fused) {
             l->w_s1.resize(D * size_t(I + H) * H4);
             l->a_s1.resize(D * Bt * size_t(I + H));
             l->s1_plan.assign(D, nullptr);
@@ -179,10 +196,16 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
                             l->w_in.data() + size_t(d) * I * H4, size_t(I) * H4 * 2);
                 std::memcpy(l->w_s1.data() + size_t(d) * (I + H) * H4 + size_t(I) * H4,
                             l->w_rec.data() + size_t(d) * H * H4, size_t(H) * H4 * 2);
-                l->s1_plan[d] = make_plan(domain, Bt, int(H4), I + H);
-                if (!l->s1_plan[d] ||
-                    rk_npu_rk3562_gemm_plan_pack_b(
-                        l->s1_plan[d], l->w_s1.data() + size_t(d) * (I + H) * H4))
+            }
+            if (l->dirs == 2) {
+                /* Both directions share one submit: batch stride selects the
+                 * second [W;R] block and the second A/C group. */
+                l->s1_plan[0] = make_plan(domain, Bt, int(H4), I + H, 1);
+                if (!l->s1_plan[0]) throw std::bad_alloc();
+            } else {
+                l->s1_plan[0] = make_plan(domain, Bt, int(H4), I + H);
+                if (!l->s1_plan[0] ||
+                    rk_npu_rk3562_gemm_plan_pack_b(l->s1_plan[0], l->w_s1.data()))
                     throw std::bad_alloc();
             }
         } else {
@@ -206,7 +229,7 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
         l->h16.resize(D * Bt * H);
 #else
         l->x32.resize(D * size_t(S) * Bt * I);
-        if (l->fused_s1) {
+        if (l->fused) {
             l->w_s1.resize(D * size_t(I + H) * H4);
             l->a_s1_32.resize(D * Bt * size_t(I + H));
             l->s1_slot.resize(D);
@@ -238,6 +261,29 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
         l->c.resize(D * Bt * H);
         l->hn.resize(D * Bt * H);
         l->cn.resize(D * Bt * H);
+#ifdef RK_NPU_SOC_RK3562
+        /* Bidirectional S>1: the two directions' recurrent weights stay
+         * resident in one 2-item chain, so each step is one submit without
+         * re-staging B. */
+        if (D == 2 && S > 1) {
+            rk_npu_rk3562_f16_chain_item items[2];
+            for (int d = 0; d < 2; ++d)
+                items[d] = {Bt, int(H4), H,
+                            l->h16.data() + size_t(d) * Bt * H,
+                            l->w_rec.data() + size_t(d) * H * H4,
+                            l->rproj.data() + size_t(d) * Bt * H4};
+            l->rec_ws = rk_npu_rk3562_f16_chain_ws_create(domain, items, 2);
+            if (!l->rec_ws) throw std::bad_alloc();
+
+            for (int d = 0; d < 2; ++d)
+                items[d] = {S * Bt, int(H4), I,
+                            l->x16.data() + size_t(d) * S * Bt * I,
+                            l->w_in.data() + size_t(d) * I * H4,
+                            l->xproj.data() + size_t(d) * S * Bt * H4};
+            l->in_ws = rk_npu_rk3562_f16_chain_ws_create(domain, items, 2);
+            if (!l->in_ws) throw std::bad_alloc();
+        }
+#endif
     } catch (...) {
         rk_npu_lstm_f16_free(l);
         return nullptr;
@@ -255,9 +301,10 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
     const bool bidir = l->cfg.direction == RK_NPU_LSTM_BIDIRECTIONAL;
     const bool reverse_only = l->cfg.direction == RK_NPU_LSTM_REVERSE;
 
-    if (l->fused_s1) {
-        /* S=1: [X0, h0] @ [W^T; R^T] is one GEMM, so the input and recurrent
-         * projections share a single submit. */
+    if (l->fused) {
+        /* Per-step projection fusion: [x_t, h_(t-1)] @ [W^T; R^T] computes
+         * both projections in one submit.  A bidirectional cell batches both
+         * directions into the same submit on RK3562. */
         std::vector<float> h(D * Bt * H), c(D * Bt * H);
         for (int d = 0; d < l->dirs; ++d)
             for (int b = 0; b < Bt; ++b)
@@ -266,46 +313,85 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
                     h[idx] = h0 ? h0[idx] : 0.0f;
                     c[idx] = c0 ? c0[idx] : 0.0f;
                 }
-        std::vector<float> gates(size_t(Bt) * H4);
-        for (int d = 0; d < l->dirs; ++d) {
+        const size_t a_stride = size_t(Bt) * (I + H);
+        float* gates = l->rproj.data();  /* [D][B][4H] */
+        for (int s = 0; s < S; ++s) {
+            const double tr = now_ms();
+            for (int d = 0; d < l->dirs; ++d) {
 #ifdef RK_NPU_SOC_RK3562
-            uint16_t* a = l->a_s1.data() + size_t(d) * Bt * (I + H);
-            for (int b = 0; b < Bt; ++b) {
-                std::memcpy(a + size_t(b) * (I + H), X + size_t(b) * I, size_t(I) * 2);
-                for (int j = 0; j < H; ++j)
-                    a[size_t(b) * (I + H) + I + j] =
-                        float_to_half(h[(size_t(d) * Bt + b) * H + j]);
-            }
-            int rc = rk_npu_rk3562_gemm_plan_run(l->s1_plan[d], Bt, a, gates.data());
-            if (rc) return rc;
+                uint16_t* a = l->a_s1.data() + size_t(d) * a_stride;
 #else
-            float* a = l->a_s1_32.data() + size_t(d) * Bt * (I + H);
-            for (int b = 0; b < Bt; ++b) {
-                for (int i = 0; i < I; ++i)
-                    a[size_t(b) * (I + H) + i] = half_to_float(X[size_t(b) * I + i]);
-                for (int j = 0; j < H; ++j)
-                    a[size_t(b) * (I + H) + I + j] = h[(size_t(d) * Bt + b) * H + j];
-            }
-            int rc = rk_npu_mm_run_packed_b_f32(l->s1_slot[d].ws, a, l->s1_slot[d].packed_b,
-                                                nullptr, gates.data(), Bt);
-            if (rc) return rc;
+                float* a = l->a_s1_32.data() + size_t(d) * a_stride;
 #endif
-            const float* bd = l->bias.data() + size_t(d) * H4;
-            for (int b = 0; b < Bt; ++b) {
-                const float* g = gates.data() + size_t(b) * H4;
-                float* cp = c.data() + (size_t(d) * Bt + b) * H;
-                float* hp = h.data() + (size_t(d) * Bt + b) * H;
-                for (int j = 0; j < H; ++j) {
-                    const float gi = sigmoidf(g[j] + bd[j]);
-                    const float go = sigmoidf(g[H + j] + bd[H + j]);
-                    const float gf = sigmoidf(g[2 * H + j] + bd[2 * H + j]);
-                    const float gg = fast_tanhf(g[3 * H + j] + bd[3 * H + j]);
-                    const float cc = gf * cp[j] + gi * gg;
-                    cp[j] = cc;
-                    hp[j] = go * fast_tanhf(cc);
+                const bool rev = reverse_only || (bidir && d == 1);
+                const int t = rev ? S - 1 - s : s;
+                for (int b = 0; b < Bt; ++b) {
+#ifdef RK_NPU_SOC_RK3562
+                    std::memcpy(a + size_t(b) * (I + H),
+                                X + (size_t(t) * Bt + b) * I, size_t(I) * 2);
+                    for (int j = 0; j < H; ++j)
+                        a[size_t(b) * (I + H) + I + j] =
+                            float_to_half(h[(size_t(d) * Bt + b) * H + j]);
+#else
+                    for (int i = 0; i < I; ++i)
+                        a[size_t(b) * (I + H) + i] =
+                            half_to_float(X[(size_t(t) * Bt + b) * I + i]);
+                    for (int j = 0; j < H; ++j)
+                        a[size_t(b) * (I + H) + I + j] =
+                            h[(size_t(d) * Bt + b) * H + j];
+#endif
                 }
-                if (Y) std::memcpy(Y + (size_t(d) * Bt + b) * H, hp, size_t(H) * sizeof(float));
             }
+#ifdef RK_NPU_SOC_RK3562
+            int rc;
+            if (l->dirs == 2) {
+                rk_npu_rk3562_gemm_layout layout{};
+                layout.batches = 2;
+                layout.a_batch_stride = a_stride;
+                layout.b_batch_stride = size_t(I + H) * H4;
+                layout.c_batch_stride = size_t(Bt) * H4;
+                rc = rk_npu_rk3562_gemm_run_host_ex(
+                    l->s1_plan[0], Bt, l->a_s1.data(), l->w_s1.data(),
+                    gates, &layout, nullptr);
+            } else {
+                rc = rk_npu_rk3562_gemm_plan_run(
+                    l->s1_plan[0], Bt, l->a_s1.data(), gates);
+            }
+#else
+            int rc = 0;
+            for (int d = 0; d < l->dirs && !rc; ++d)
+                rc = rk_npu_mm_run_packed_b_f32(
+                    l->s1_slot[d].ws, l->a_s1_32.data() + size_t(d) * a_stride,
+                    l->s1_slot[d].packed_b, nullptr,
+                    gates + size_t(d) * Bt * H4, Bt);
+#endif
+            if (rc) return rc;
+            l->stats.recurrent_gemm_ms += now_ms() - tr;
+            l->stats.recurrent_gemm_calls++;
+
+            const double tg = now_ms();
+            for (int d = 0; d < l->dirs; ++d) {
+                const bool rev = reverse_only || (bidir && d == 1);
+                const int t = rev ? S - 1 - s : s;
+                const float* bd = l->bias.data() + size_t(d) * H4;
+                for (int b = 0; b < Bt; ++b) {
+                    const float* g = gates + (size_t(d) * Bt + b) * H4;
+                    float* cp = c.data() + (size_t(d) * Bt + b) * H;
+                    float* hp = h.data() + (size_t(d) * Bt + b) * H;
+                    for (int j = 0; j < H; ++j) {
+                        const float gi = sigmoidf(g[j] + bd[j]);
+                        const float go = sigmoidf(g[H + j] + bd[H + j]);
+                        const float gf = sigmoidf(g[2 * H + j] + bd[2 * H + j]);
+                        const float gg = fast_tanhf(g[3 * H + j] + bd[3 * H + j]);
+                        const float cc = gf * cp[j] + gi * gg;
+                        cp[j] = cc;
+                        hp[j] = go * fast_tanhf(cc);
+                    }
+                    if (Y) std::memcpy(Y + ((size_t(t) * D + d) * Bt + b) * H,
+                                       hp, size_t(H) * sizeof(float));
+                }
+            }
+            l->stats.gate_ms += now_ms() - tg;
         }
         if (Yh) std::memcpy(Yh, h.data(), D * Bt * H * sizeof(float));
         if (Yc) std::memcpy(Yc, c.data(), D * Bt * H * sizeof(float));
@@ -325,22 +411,32 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
     }
 
 #ifdef RK_NPU_SOC_RK3562
-    for (int d = 0; d < l->dirs; ++d) {
-        if (!l->batched) {
-            int rc = rk_npu_rk3562_gemm_plan_run(l->in_plan[d], S * Bt,
-                                                 l->x16.data() + size_t(d) * S * Bt * I,
-                                                 l->xproj.data() + size_t(d) * S * Bt * H4);
-            if (rc) return rc;
+    {
+        int rc;
+        if (l->in_ws) {
+            rk_npu_rk3562_f16_chain_item items[2];
+            for (int d = 0; d < 2; ++d)
+                items[d] = {S * Bt, int(H4), I,
+                            l->x16.data() + size_t(d) * S * Bt * I, nullptr,
+                            l->xproj.data() + size_t(d) * S * Bt * H4};
+            rc = rk_npu_rk3562_f16_chain_ws_run_resident_b(l->in_ws, items, 2);
+        } else if (l->batched) {
+            rk_npu_rk3562_gemm_layout layout{};
+            layout.batches = 2;
+            layout.a_batch_stride = size_t(S) * Bt * I;
+            layout.b_batch_stride = size_t(I) * H4;
+            layout.c_batch_stride = size_t(S) * Bt * H4;
+            rc = rk_npu_rk3562_gemm_run_host_ex(l->in_plan[0], S * Bt,
+                                                l->x16.data(), l->w_in.data(),
+                                                l->xproj.data(), &layout, nullptr);
+        } else {
+            rc = 0;
+            for (int d = 0; d < l->dirs && !rc; ++d)
+                rc = rk_npu_rk3562_gemm_plan_run(
+                    l->in_plan[d], S * Bt,
+                    l->x16.data() + size_t(d) * S * Bt * I,
+                    l->xproj.data() + size_t(d) * S * Bt * H4);
         }
-    }
-    if (l->batched) {
-        rk_npu_rk3562_gemm_layout layout{};
-        layout.batches = 2;
-        layout.a_batch_stride = size_t(S) * Bt * I;
-        layout.b_batch_stride = size_t(I) * H4;
-        layout.c_batch_stride = size_t(S) * Bt * H4;
-        int rc = rk_npu_rk3562_gemm_run_host_ex(l->in_plan[0], S * Bt, l->x16.data(),
-                                                l->w_in.data(), l->xproj.data(), &layout, nullptr);
         if (rc) return rc;
     }
 #else
@@ -372,34 +468,72 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
     for (int s = 0; s < S; ++s) {
         const double tr = now_ms();
 #ifdef RK_NPU_SOC_RK3562
-        for (int d = 0; d < l->dirs; ++d) {
-            uint16_t* hd = l->h16.data() + size_t(d) * Bt * H;
-            for (int b = 0; b < Bt; ++b)
-                for (int j = 0; j < H; ++j)
-                    hd[size_t(b) * H + j] = float_to_half(l->h[(size_t(d) * Bt + b) * H + j]);
-            if (!l->batched) {
-                int rc = rk_npu_rk3562_gemm_plan_run(l->rec_plan[d], Bt, hd,
-                                                     l->rproj.data() + size_t(d) * Bt * H4);
-                if (rc) return rc;
+        int rc = 0;
+        if (l->cpu_rec) {
+            for (int d = 0; d < l->dirs; ++d)
+                for (int b = 0; b < Bt; ++b) {
+                    float* rp = l->rproj.data() + (size_t(d) * Bt + b) * H4;
+                    std::fill(rp, rp + H4, 0.0f);
+                    const float* hv = l->h.data() + (size_t(d) * Bt + b) * H;
+                    const float* wd = l->w_rec_t.data() + size_t(d) * H * H4;
+                    for (int i = 0; i < H; ++i) {
+                        const float x = hv[i];
+                        const float* wr = wd + size_t(i) * H4;
+                        for (int j = 0; j < int(H4); ++j) rp[j] += x * wr[j];
+                    }
+                }
+        } else {
+            for (int d = 0; d < l->dirs; ++d) {
+                uint16_t* hd = l->h16.data() + size_t(d) * Bt * H;
+                for (int b = 0; b < Bt; ++b)
+                    for (int j = 0; j < H; ++j)
+                        hd[size_t(b) * H + j] = float_to_half(l->h[(size_t(d) * Bt + b) * H + j]);
+            }
+            if (l->rec_ws) {
+                rk_npu_rk3562_f16_chain_item items[2];
+                for (int d = 0; d < 2; ++d)
+                    items[d] = {Bt, int(H4), H,
+                                l->h16.data() + size_t(d) * Bt * H, nullptr,
+                                l->rproj.data() + size_t(d) * Bt * H4};
+                rc = rk_npu_rk3562_f16_chain_ws_run_resident_b(l->rec_ws, items, 2);
+            } else if (l->batched) {
+                rk_npu_rk3562_gemm_layout layout{};
+                layout.batches = 2;
+                layout.a_batch_stride = size_t(Bt) * H;
+                layout.b_batch_stride = size_t(H) * H4;
+                layout.c_batch_stride = size_t(Bt) * H4;
+                rc = rk_npu_rk3562_gemm_run_host_ex(l->rec_plan[0], Bt, l->h16.data(),
+                                                    l->w_rec.data(), l->rproj.data(), &layout, nullptr);
+            } else {
+                for (int d = 0; d < l->dirs && !rc; ++d)
+                    rc = rk_npu_rk3562_gemm_plan_run(
+                        l->rec_plan[d], Bt, l->h16.data() + size_t(d) * Bt * H,
+                        l->rproj.data() + size_t(d) * Bt * H4);
             }
         }
-        if (l->batched) {
-            rk_npu_rk3562_gemm_layout layout{};
-            layout.batches = 2;
-            layout.a_batch_stride = size_t(Bt) * H;
-            layout.b_batch_stride = size_t(H) * H4;
-            layout.c_batch_stride = size_t(Bt) * H4;
-            int rc = rk_npu_rk3562_gemm_run_host_ex(l->rec_plan[0], Bt, l->h16.data(),
-                                                    l->w_rec.data(), l->rproj.data(), &layout, nullptr);
-            if (rc) return rc;
-        }
+        if (rc) return rc;
 #else
-        for (int d = 0; d < l->dirs; ++d) {
-            int rc = rk_npu_mm_run_packed_b_f32(
-                l->rec_slot[d].ws, l->h.data() + size_t(d) * Bt * H,
-                l->rec_slot[d].packed_b, nullptr,
-                l->rproj.data() + size_t(d) * Bt * H4, Bt);
-            if (rc) return rc;
+        if (l->cpu_rec) {
+            for (int d = 0; d < l->dirs; ++d)
+                for (int b = 0; b < Bt; ++b) {
+                    float* rp = l->rproj.data() + (size_t(d) * Bt + b) * H4;
+                    std::fill(rp, rp + H4, 0.0f);
+                    const float* hv = l->h.data() + (size_t(d) * Bt + b) * H;
+                    const float* wd = l->w_rec_t.data() + size_t(d) * H * H4;
+                    for (int i = 0; i < H; ++i) {
+                        const float x = hv[i];
+                        const float* wr = wd + size_t(i) * H4;
+                        for (int j = 0; j < int(H4); ++j) rp[j] += x * wr[j];
+                    }
+                }
+        } else {
+            for (int d = 0; d < l->dirs; ++d) {
+                int rc = rk_npu_mm_run_packed_b_f32(
+                    l->rec_slot[d].ws, l->h.data() + size_t(d) * Bt * H,
+                    l->rec_slot[d].packed_b, nullptr,
+                    l->rproj.data() + size_t(d) * Bt * H4, Bt);
+                if (rc) return rc;
+            }
         }
 #endif
         l->stats.recurrent_gemm_ms += now_ms() - tr;
@@ -455,6 +589,8 @@ extern "C" void rk_npu_lstm_f16_get_stats(const rk_npu_lstm_f16* l,
 extern "C" void rk_npu_lstm_f16_free(rk_npu_lstm_f16* l) {
     if (!l) return;
 #ifdef RK_NPU_SOC_RK3562
+    if (l->in_ws) rk_npu_rk3562_f16_chain_ws_free(l->in_ws);
+    if (l->rec_ws) rk_npu_rk3562_f16_chain_ws_free(l->rec_ws);
     for (auto* p : l->in_plan)
         if (p) rk_npu_rk3562_gemm_plan_free(p);
     for (auto* p : l->rec_plan)
