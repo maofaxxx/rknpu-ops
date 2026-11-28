@@ -128,6 +128,7 @@ Runtime settings are described in [ENV.md](ENV.md) and the operator guides.
 | Add + RMSNorm | [rk_npu_add_rmsnorm_f16.h](include/rk_npu_add_rmsnorm_f16.h) | Fixed shapes: M=1/128, D=4096, eps=1e-5 |
 | ONNX-style LSTM | [rk_npu_lstm_f16.h](include/rk_npu_lstm_f16.h) | RK3562/RK3588; forward/reverse/bidirectional, GEMM-based |
 | Fused 1×1 Conv | [rk_npu_conv1x1_f16.h](include/rk_npu_conv1x1_f16.h) | BN folded into weights, bias + ReLU/Sigmoid/PRelu |
+| Fused GEMM epilogue | [rk_npu_gemm_epilogue_f16.h](include/rk_npu_gemm_epilogue_f16.h) | bias + ReLU/Sigmoid/PRelu/GELU |
 
 See [API and implementation notes](docs/API.md) for ownership, layouts, tuning,
 compression, execution examples and detailed limits. Experimental private W4
@@ -210,6 +211,16 @@ the resident packed-B plan, RK3588 uses `rk_npu_mm_run_packed_b_f32` with a
 resident packed weight.  Input is FP16 NCHW and output is FP32 NCHW; batch is
 supported.  The board test covers batch=2, Cin=8, Cout=10, H=1, W=21 with BN
 and PRelu (`max_abs` 1.2e-4, about 0.051 ms/call on RK3562).
+
+## Fused GEMM epilogue
+
+`rk_npu_gemm_epilogue_f16` is the general linear-layer counterpart of the
+fused 1×1 convolution: `C[M,N] = act(A[M,K] @ B[K,N] + bias[N])`, with
+ReLU, Sigmoid, per-column PRelu or GELU.  A/B are compact FP16, C is FP32;
+the operation is model-independent and works for any M/N/K.  RK3562 uses the
+resident packed-B GEMM plan, RK3588 uses `rk_npu_mm` with a resident packed
+weight.  The board test covers `6×128×40 + GELU`, `64×160×80 + PRelu` and
+`1×1536×512 + Sigmoid`; all pass with `rel_rms` around `1e-6`.
 
 ## Attention and KV cache
 
