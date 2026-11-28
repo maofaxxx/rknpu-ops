@@ -46,6 +46,12 @@ int rk_npu_rk3562_lut_table_f16_device(
     rk_npu_iommu_domain* domain, int rows, int cols, const uint16_t* table,
     int32_t offset, uint16_t scale, const rk_npu_mem* a, const rk_npu_mem* c);
 
+/* One-submit DPU sigmoid on a 16x32 FP16 tile (count must be 512).  Uses a
+ * Q15 sigmoid table for x<=0 and the sign-mask identity for x>0. */
+int rk_npu_rk3562_sigmoid_f16_device(
+    rk_npu_iommu_domain* domain, int count, const rk_npu_mem* a,
+    const rk_npu_mem* c);
+
 /* SiLU: x / (1 + exp(-x)); SwiGLU: silu(gate) * up with [rows, 2*width]
  * gate columns followed by up columns. */
 int rk_npu_rk3562_silu_f16(rk_npu_iommu_domain* domain, int count,

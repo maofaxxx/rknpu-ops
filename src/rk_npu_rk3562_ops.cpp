@@ -1,4 +1,4 @@
-#include "rk_npu_rk3562_ops.h"
+﻿#include "rk_npu_rk3562_ops.h"
 #include "rk_npu_half_bits.h"
 #include "rk_npu_internal.h"
 
@@ -484,6 +484,200 @@ extern "C" int rk_npu_rk3562_lut_table_f16_device(
     int32_t offset, uint16_t scale, const rk_npu_mem* a, const rk_npu_mem* c) {
     if (!table) return RK_NPU_ERR_PARAM;
     return lut_device_run(domain, rows, cols, a, c, table, offset, scale);
+}
+
+namespace {
+
+void build_sigmoid_table(uint16_t* table) {
+    for (int i = 0; i < 2 * 513; ++i) {
+        const int bank = i / 513;
+        const int entry = i % 513;
+        const int logical = bank == 0 ? entry : 510 + entry;
+        const int j = std::min(logical, 1020);
+        const float x = (float(j) * 32.0f - 32640.0f) / 2040.0f;
+        const float y = 1.0f / (1.0f + std::exp(-x));
+        table[i] = uint16_t(std::nearbyint(y * 32767.0f));
+    }
+}
+
+void build_mask_table(uint16_t* table) {
+    for (int i = 0; i < 2 * 513; ++i) {
+        const int bank = i / 513;
+        const int entry = i % 513;
+        const int logical = bank == 0 ? entry : 510 + entry;
+        const int j = std::min(logical, 1020);
+        const float x = (float(j) * 32.0f - 32640.0f) / 2040.0f;
+        table[i] = uint16_t(x < 0.0f ? 32767 : 0);
+    }
+}
+
+int copy_lut_bodies(rk_npu_iommu_domain* domain, const uint16_t* table,
+                    uint64_t input, uint64_t output,
+                    std::vector<uint64_t>& setup, std::vector<uint64_t>& tile) {
+    ElementwiseBuffers b{domain->ctx};
+    int rc = rk_npu_mem_alloc(domain, (LutPrefixWords + LutTileWords) * sizeof(uint64_t),
+                              RK_NPU_MEM_DATA_DEFAULT, &b.commands);
+    if (rc == RK_NPU_OK)
+        rc = rk_npu_mem_alloc(domain, 2 * sizeof(rknpu_task),
+                              RK_NPU_MEM_KERNEL_MAPPING, &b.task);
+    if (rc == RK_NPU_OK)
+        rc = prepare_lut_table(b, 16, 32, input, output, table, 0, 0,
+                               domain->ctx, &b.task);
+    if (rc == RK_NPU_OK) {
+        auto* words = static_cast<uint64_t*>(b.commands.vaddr);
+        setup.assign(words, words + LutSetupWords);
+        tile.assign(words + LutPrefixWords, words + LutPrefixWords + 82);
+    }
+    return rc;
+}
+
+int copy_ew_body(rk_npu_iommu_domain* domain, bool multiply, uint64_t lhs,
+                 uint64_t rhs, uint64_t output, std::vector<uint64_t>& body) {
+    ElementwiseBuffers b{domain->ctx};
+    int rc = rk_npu_mem_alloc(domain, ElementwiseCommandBytes,
+                              RK_NPU_MEM_DATA_DEFAULT, &b.commands);
+    if (rc == RK_NPU_OK)
+        rc = rk_npu_mem_alloc(domain, sizeof(rknpu_task),
+                              RK_NPU_MEM_KERNEL_MAPPING, &b.task);
+    if (rc == RK_NPU_OK)
+        rc = prepare_elementwise(b, multiply, lhs, rhs, output);
+    if (rc == RK_NPU_OK)
+        body.assign(static_cast<uint64_t*>(b.commands.vaddr),
+                    static_cast<uint64_t*>(b.commands.vaddr) + ElementwiseBodyWords);
+    return rc;
+}
+
+}  // namespace
+
+extern "C" int rk_npu_rk3562_sigmoid_f16_device(
+    rk_npu_iommu_domain* domain, int count, const rk_npu_mem* a,
+    const rk_npu_mem* c) try {
+    if (!domain || !a || !c || count <= 0 || count % int(ElementwiseTile) != 0)
+        return RK_NPU_ERR_PARAM;
+    const size_t bytes = size_t(count) * sizeof(uint16_t);
+    if (a->size < bytes || c->size < bytes || a->iommu_domain_id != domain->id ||
+        c->iommu_domain_id != domain->id)
+        return RK_NPU_ERR_PARAM;
+
+    const int tiles = count / int(ElementwiseTile);
+    if (tiles != 1) return RK_NPU_ERR_PARAM;  /* first cut: one 16x32 tile */
+    rk_npu_mem scratch[11]{};
+    for (auto& m : scratch) {
+        const int rc = rk_npu_mem_alloc(domain, ElementwiseBytes,
+                                        RK_NPU_MEM_DATA_DEFAULT, &m);
+        if (rc) {
+            for (auto& q : scratch)
+                if (q.handle) rk_npu_mem_free(domain->ctx, &q);
+            return rc;
+        }
+    }
+    rk_npu_mem cneg{}, cone{}, cinv{};
+    int rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, &cneg);
+    if (rc == RK_NPU_OK) rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, &cone);
+    if (rc == RK_NPU_OK) rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, &cinv);
+    if (rc == RK_NPU_OK) {
+        for (int i = 0; i < int(ElementwiseTile); ++i) {
+            static_cast<uint16_t*>(cneg.vaddr)[i] = float_to_half(-1.0f);
+            static_cast<uint16_t*>(cone.vaddr)[i] = float_to_half(1.0f);
+            static_cast<uint16_t*>(cinv.vaddr)[i] = float_to_half(1.0f / 32768.0f);
+        }
+        rc = rk_npu_mem_sync(domain->ctx, &cneg, RK_NPU_SYNC_TO_DEVICE);
+        if (rc == RK_NPU_OK) rc = rk_npu_mem_sync(domain->ctx, &cone, RK_NPU_SYNC_TO_DEVICE);
+        if (rc == RK_NPU_OK) rc = rk_npu_mem_sync(domain->ctx, &cinv, RK_NPU_SYNC_TO_DEVICE);
+    }
+    rk_npu_mem& neg = scratch[0];
+    rk_npu_mem& sneg = scratch[1];
+    rk_npu_mem& spos = scratch[2];
+    rk_npu_mem& mask = scratch[3];
+    rk_npu_mem& sneg_n = scratch[4];
+    rk_npu_mem& spos_n = scratch[5];
+    rk_npu_mem& mask_n = scratch[6];
+    rk_npu_mem& sum = scratch[7];
+    rk_npu_mem& t1 = scratch[8];
+    rk_npu_mem& t2 = scratch[9];
+    rk_npu_mem& tmp = scratch[10];
+
+    std::vector<std::vector<uint64_t>> bodies;
+    std::vector<int> op_idx;
+    uint16_t sig_table[2 * 513], mask_table[2 * 513];
+    build_sigmoid_table(sig_table);
+    build_mask_table(mask_table);
+    auto add_ew = [&](bool mul, const rk_npu_mem& lhs, const rk_npu_mem& rhs,
+                      const rk_npu_mem& out) {
+        bodies.emplace_back();
+        if (rc == RK_NPU_OK)
+            rc = copy_ew_body(domain, mul, lhs.dma_addr, rhs.dma_addr, out.dma_addr,
+                              bodies.back());
+        op_idx.push_back(2);
+    };
+    auto add_lut = [&](const uint16_t* table, uint64_t in, uint64_t out) {
+        std::vector<uint64_t> setup, tile;
+        if (rc == RK_NPU_OK)
+            rc = copy_lut_bodies(domain, table, in, out, setup, tile);
+        bodies.push_back(std::move(setup));
+        op_idx.push_back(1);
+        bodies.push_back(std::move(tile));
+        op_idx.push_back(1);
+    };
+
+    add_ew(true, *a, cneg, neg);
+    add_lut(sig_table, a->dma_addr, sneg.dma_addr);
+    add_lut(sig_table, neg.dma_addr, spos.dma_addr);
+    add_lut(mask_table, neg.dma_addr, mask.dma_addr);
+    add_ew(true, sneg, cinv, sneg_n);
+    add_ew(true, spos, cinv, spos_n);
+    add_ew(true, mask, cinv, mask_n);
+    add_ew(false, spos_n, sneg_n, sum);
+    add_ew(true, sum, cneg, t1);
+    add_ew(false, t1, cone, t2);
+    add_ew(true, t2, mask_n, tmp);
+    add_ew(false, sneg_n, tmp, *c);
+    if (!rc && bodies.size() == op_idx.size()) {
+        int words = 0;
+        std::vector<int> bases;
+        for (auto& b : bodies) {
+            bases.push_back(words);
+            words += int((b.size() + 4 + 1) & ~size_t(1));
+        }
+        rk_npu_mem commands{}, tasks{};
+        rc = rk_npu_mem_alloc(domain, size_t(words) * sizeof(uint64_t),
+                              RK_NPU_MEM_DATA_DEFAULT, &commands);
+        if (rc == RK_NPU_OK)
+            rc = rk_npu_mem_alloc(domain, bodies.size() * sizeof(rknpu_task),
+                                  RK_NPU_MEM_KERNEL_MAPPING, &tasks);
+        if (rc == RK_NPU_OK) {
+            auto* cmd = static_cast<uint64_t*>(commands.vaddr);
+            auto* tk = static_cast<rknpu_task*>(tasks.vaddr);
+            std::memset(tk, 0, bodies.size() * sizeof(rknpu_task));
+            rknpu2_matmul_open::detail::write_chain(
+                cmd, tk, commands.dma_addr, bodies, bases, {0x18u, 1u, 0x18u});
+            for (size_t i = 0; i < bodies.size(); ++i) {
+                tk[i].op_idx = op_idx[i];
+                tk[i].int_mask = 0x300;
+                tk[i].int_clear = 0x1ffff;
+            }
+            rc = rk_npu_mem_sync(domain->ctx, &commands, RK_NPU_SYNC_TO_DEVICE);
+            if (rc == RK_NPU_OK) {
+                rknpu_submit job{};
+                job.flags = RKNPU_JOB_PC;
+                job.timeout = 500;
+                job.task_number = int(bodies.size());
+                job.task_obj_addr = tasks.obj_addr;
+                job.subcore_task[0] = {0u, uint32_t(bodies.size())};
+                job.fence_fd = -1;
+                if (ioctl(domain->ctx->fd, IOCTL_SUBMIT, &job) < 0) rc = RK_NPU_ERR_SUBMIT;
+            }
+        }
+        if (tasks.handle) rk_npu_mem_free(domain->ctx, &tasks);
+        if (commands.handle) rk_npu_mem_free(domain->ctx, &commands);
+    }
+    for (auto& m : scratch)
+        if (m.handle) rk_npu_mem_free(domain->ctx, &m);
+    for (auto* m : {&cneg, &cone, &cinv})
+        if (m->handle) rk_npu_mem_free(domain->ctx, m);
+    return rc;
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
 }
 
 extern "C" int rk_npu_rk3562_silu_f16(
