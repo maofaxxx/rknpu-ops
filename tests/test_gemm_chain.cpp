@@ -82,6 +82,39 @@ int main(int argc, char** argv) {
                     rel_rms(it.C, ref));
     }
 
+    /* Device-output variant: C stays in NPU-visible memory. */
+    rk_npu_mem cmem[3]{};
+    rk_npu_rk3562_f16_chain_dev_item ditems[3]{};
+    double dev_worst = 0;
+    for (int i = 0; i < 3; ++i) {
+        const size_t tm = std::max<size_t>(16, (size_t(items[i].M) + 15) / 16 * 16);
+        if (rk_npu_mem_alloc(dom, tm * size_t(items[i].N) * sizeof(float),
+                             RK_NPU_MEM_DATA_DEFAULT, &cmem[i])) {
+            std::printf("cmem alloc failed\n");
+            return 1;
+        }
+        ditems[i] = {items[i].M, items[i].N, items[i].K, items[i].A.data(),
+                     items[i].B.data(), &cmem[i]};
+    }
+    const int drc = rk_npu_rk3562_f16_chain_ws_run_dev_c(ws, ditems, 3);
+    for (int i = 0; i < 3; ++i) {
+        rk_npu_mem_sync(ctx, &cmem[i], RK_NPU_SYNC_FROM_DEVICE);
+        const auto* src = static_cast<const float*>(cmem[i].vaddr);
+        const Item& it = items[i];
+        std::vector<float> ref(size_t(it.M) * it.N);
+        for (int m = 0; m < it.M; ++m)
+            for (int n = 0; n < it.N; ++n) {
+                float sum = 0;
+                for (int k = 0; k < it.K; ++k)
+                    sum += half_to_float(it.A[size_t(m) * it.K + k]) *
+                           half_to_float(it.B[size_t(k) * it.N + n]);
+                ref[size_t(m) * it.N + n] = sum;
+            }
+        const std::vector<float> got(src, src + size_t(it.M) * it.N);
+        dev_worst = std::max(dev_worst, rel_rms(got, ref));
+    }
+    std::printf("dev_c rc=%d worst_rel=%.3e\n", drc, dev_worst);
+
     const int loops = 100;
     for (int i = 0; i < 5; ++i) rk_npu_rk3562_f16_chain(dom, desc, 3);
     double t0 = now_ms();
@@ -104,9 +137,16 @@ int main(int argc, char** argv) {
     for (int i = 0; i < loops; ++i) rk_npu_rk3562_f16_chain_ws_run(ws, desc, 3);
     const double ws_ms = (now_ms() - t0) / loops;
 
-    std::printf("chain %.3f ms (one-shot)  workspace %.3f ms  separate %.3f ms  ws_speedup %.2fx  rc=%d/%d\n",
-                chain_ms, ws_ms, separate_ms, separate_ms / ws_ms, rc, wsrc);
+    for (int i = 0; i < 5; ++i) rk_npu_rk3562_f16_chain_ws_run_dev_c(ws, ditems, 3);
+    t0 = now_ms();
+    for (int i = 0; i < loops; ++i) rk_npu_rk3562_f16_chain_ws_run_dev_c(ws, ditems, 3);
+    const double dev_ms = (now_ms() - t0) / loops;
+
+    std::printf("chain %.3f ms (one-shot)  workspace %.3f ms  dev_c %.3f ms  separate %.3f ms  ws_speedup %.2fx  rc=%d/%d\n",
+                chain_ms, ws_ms, dev_ms, separate_ms, separate_ms / ws_ms, rc, wsrc);
     rk_npu_rk3562_f16_chain_ws_free(ws);
+    for (int i = 0; i < 3; ++i)
+        if (cmem[i].handle) rk_npu_mem_free(ctx, &cmem[i]);
     rk_npu_iommu_domain_free(dom);
     rk_npu_close(ctx);
     return 0;

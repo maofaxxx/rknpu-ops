@@ -1263,6 +1263,9 @@ struct rk_npu_rk3562_f16_chain_ws {
     rk_npu_iommu_domain* domain = nullptr;
     std::vector<std::unique_ptr<TileBuffers>> tb;
     std::vector<int> M, N, K;
+    std::vector<int> bases;
+    std::vector<size_t> body_words;
+    std::vector<int> tile_m, tile_n;
     rk_npu_mem arena{}, task{};
     int total = 0;
 };
@@ -1306,6 +1309,8 @@ extern "C" rk_npu_rk3562_f16_chain_ws* rk_npu_rk3562_f16_chain_ws_create(
                 rk_npu_rk3562_f16_chain_ws_free(ws);
                 return nullptr;
             }
+            ws->tile_m.push_back(int(tb->tile_m));
+            ws->tile_n.push_back(int(tb->tile_n));
             ws->tb.push_back(std::move(tb));
             ws->M.push_back(it.M);
             ws->N.push_back(it.N);
@@ -1317,13 +1322,13 @@ extern "C" rk_npu_rk3562_f16_chain_ws* rk_npu_rk3562_f16_chain_ws_create(
     }
 
     std::vector<std::vector<uint64_t>> bodies;
-    std::vector<int> bases;
     int qwords = 0;
     for (const auto& d : deferred) {
         for (size_t i = 0; i < d.count; ++i) {
             const uint64_t* src = d.body + i * d.stride;
             bodies.emplace_back(src, src + d.body_words);
-            bases.push_back(qwords);
+            ws->bases.push_back(qwords);
+            ws->body_words.push_back(d.body_words);
             qwords += int((d.body_words + 4 + 1) & ~size_t(1));
         }
     }
@@ -1340,7 +1345,7 @@ extern "C" rk_npu_rk3562_f16_chain_ws* rk_npu_rk3562_f16_chain_ws_create(
     if (rc == RK_NPU_OK) {
         rknpu2_matmul_open::detail::write_chain(
             static_cast<uint64_t*>(ws->arena.vaddr), static_cast<rknpu_task*>(ws->task.vaddr),
-            ws->arena.dma_addr, bodies, bases, {0xdu, 0u, 0xdu});
+            ws->arena.dma_addr, bodies, ws->bases, {0xdu, 0u, 0xdu});
         rc = sync_prefix(domain->ctx, ws->arena, size_t(qwords) * sizeof(uint64_t),
                          RK_NPU_SYNC_TO_DEVICE);
         if (rc == RK_NPU_OK)
@@ -1396,6 +1401,63 @@ extern "C" int rk_npu_rk3562_f16_chain_ws_run(
                         src + size_t(row) * tb.tile_n, size_t(items[i].N) * sizeof(float));
     }
     return RK_NPU_OK;
+}
+
+extern "C" int rk_npu_rk3562_f16_chain_ws_run_dev_c(
+    rk_npu_rk3562_f16_chain_ws* ws, const rk_npu_rk3562_f16_chain_dev_item* items,
+    int count) {
+    if (!ws || !items || count != int(ws->tb.size())) return RK_NPU_ERR_PARAM;
+    struct Guard {
+        std::vector<DeferredChain>* prev;
+        explicit Guard(std::vector<DeferredChain>* p) : prev(g_deferred_chains) {
+            g_deferred_chains = p;
+        }
+        ~Guard() { g_deferred_chains = prev; }
+    };
+    std::vector<DeferredChain> ignored;
+    Guard guard(&ignored);
+    for (int i = 0; i < count; ++i) {
+        const auto& it = items[i];
+        if (it.M != ws->M[size_t(i)] || it.N != ws->N[size_t(i)] ||
+            it.K != ws->K[size_t(i)] || !it.A || !it.B || !it.C)
+            return RK_NPU_ERR_PARAM;
+        const size_t need = size_t(ws->tile_m[size_t(i)]) * size_t(ws->tile_n[size_t(i)]) * sizeof(float);
+        if (!it.C->vaddr || it.C->size < need || it.C->iommu_domain_id != ws->domain->id ||
+            (it.C->dma_addr & 15) || ws->tile_n[size_t(i)] != it.N)
+            return RK_NPU_ERR_PARAM;
+        const size_t tm = std::max<size_t>(16, std::min<size_t>(256, (size_t(it.M) + 15) / 16 * 16));
+        const size_t tn = std::max<size_t>(8, std::min<size_t>(256, (size_t(it.N) + 7) / 8 * 8));
+        const int rc = run_gemm<uint16_t, float>(
+            ws->domain, it.M, it.N, it.K, 1, it.A, it.B, static_cast<float*>(nullptr),
+            [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
+            RK_NPU_FUSE_NONE, nullptr, ws->tb[size_t(i)].get(), false, nullptr, nullptr,
+            0, tm, tn, false, 0, 0, 0, 0, 0, 0, false, /*copy_output=*/false,
+            nullptr);
+        if (rc) return rc;
+    }
+
+    auto* words = static_cast<uint64_t*>(ws->arena.vaddr);
+    for (int i = 0; i < count; ++i) {
+        uint64_t* body = words + ws->bases[size_t(i)];
+        for (size_t j = 0; j < ws->body_words[size_t(i)]; ++j)
+            if ((body[j] & 0xffff) == OutputAddressReg)
+                body[j] = E(0x1001, OutputAddressReg, uint32_t(items[i].C->dma_addr));
+    }
+    int rc = sync_prefix(ws->domain->ctx, ws->arena, ws->arena.size, RK_NPU_SYNC_TO_DEVICE);
+    if (rc == RK_NPU_OK)
+        rc = rknpu2_matmul_open::detail::do_submit(
+            ws->domain->ctx->fd, ws->task.obj_addr, ws->total, 0, 6000, true);
+
+    /* Restore the cached host-output addresses for the next ws_run. */
+    for (int i = 0; i < count; ++i) {
+        uint64_t* body = words + ws->bases[size_t(i)];
+        for (size_t j = 0; j < ws->body_words[size_t(i)]; ++j)
+            if ((body[j] & 0xffff) == OutputAddressReg)
+                body[j] = E(0x1001, OutputAddressReg,
+                            uint32_t(ws->tb[size_t(i)]->c.dma_addr));
+    }
+    (void)sync_prefix(ws->domain->ctx, ws->arena, ws->arena.size, RK_NPU_SYNC_TO_DEVICE);
+    return rc;
 }
 
 extern "C" void rk_npu_rk3562_f16_chain_ws_free(rk_npu_rk3562_f16_chain_ws* ws) {

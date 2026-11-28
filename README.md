@@ -242,6 +242,14 @@ The workspace is the fast path.  Board result for three different shapes
 workspace 0.163 ms   separate 2.736 ms   16.8x
 ```
 
+`rk_npu_rk3562_f16_chain_ws_run_dev_c` keeps C in NPU memory instead of copying
+it to the host: the caller supplies an FP32 `rk_npu_mem` with the plan's padded
+rows (`tile_m * N` floats), patches the cached C address, submits, and syncs C
+only when needed.  The same three-shape test measures `0.146 ms` and a maximum
+`rel_rms` of `1.5e-7`.  A is still packed from host memory; chaining C directly
+into the next GEMM requires a device-A layout transform, which is the next
+step.
+
 This is the runtime building block for LLM QKV/MoE-style multi-GEMM dispatch
 and for a future cross-op task chain.
 
