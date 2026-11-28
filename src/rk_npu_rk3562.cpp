@@ -781,9 +781,9 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
              bool transpose_a = false, int lda = 0, int ldb = 0, int ldc = 0,
              size_t a_batch_stride = 0, size_t b_batch_stride = 0, size_t c_batch_stride = 0,
              bool b_broadcast = false, bool copy_output = true,
-             const rk_npu_mem* device_a = nullptr) {
+             const rk_npu_mem* device_a = nullptr, bool reuse_b = false) {
     if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 ||
-        (!a && !device_a) || (!b && !resident_b) || (!c && copy_output))
+        (!a && !device_a) || (!b && !resident_b && !reuse_b) || (!c && copy_output))
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
     if (uint64_t(M) * K > PTRDIFF_MAX / sizeof(*a) / batches ||
@@ -988,7 +988,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         for (size_t row = 0; row < rows; ++row)
                             std::copy_n(batch_a + (m + row) * a_ld + k, reduction, packed_a + row * tile_k);
                     }
-                    if (!resident_b) {
+                    if (!resident_b && !reuse_b) {
                         if (!wide || !b_packed) {
                             if (cols != tile_n || reduction != tile_k) std::fill_n(packed_b_slot, tile_n * tile_k, Input{});
                             for (size_t start = 0; start < reduction; start += weight_tile_k) {
@@ -1011,7 +1011,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                                 b_packed = true;
                             }
                         }
-                    } else {
+                    } else if (resident_b) {
                         const size_t nt = n / tile_n;
                         const size_t kt = k / tile_k;
                         auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
@@ -1359,9 +1359,9 @@ extern "C" rk_npu_rk3562_f16_chain_ws* rk_npu_rk3562_f16_chain_ws_create(
     return ws;
 }
 
-extern "C" int rk_npu_rk3562_f16_chain_ws_run(
+static int chain_ws_run_impl(
     rk_npu_rk3562_f16_chain_ws* ws, const rk_npu_rk3562_f16_chain_item* items,
-    int count) {
+    int count, bool reuse_b) {
     if (!ws || !items || count != int(ws->tb.size())) return RK_NPU_ERR_PARAM;
     struct Guard {
         std::vector<DeferredChain>* prev;
@@ -1375,16 +1375,17 @@ extern "C" int rk_npu_rk3562_f16_chain_ws_run(
     for (int i = 0; i < count; ++i) {
         const auto& it = items[i];
         if (it.M != ws->M[size_t(i)] || it.N != ws->N[size_t(i)] ||
-            it.K != ws->K[size_t(i)] || !it.A || !it.B || !it.C)
+            it.K != ws->K[size_t(i)] || !it.A || (!reuse_b && !it.B) || !it.C)
             return RK_NPU_ERR_PARAM;
         const size_t tm = std::max<size_t>(16, std::min<size_t>(256, (size_t(it.M) + 15) / 16 * 16));
         const size_t tn = std::max<size_t>(8, std::min<size_t>(256, (size_t(it.N) + 7) / 8 * 8));
         const int rc = run_gemm<uint16_t, float>(
-            ws->domain, it.M, it.N, it.K, 1, it.A, it.B, it.C,
+            ws->domain, it.M, it.N, it.K, 1, it.A,
+            reuse_b ? static_cast<const uint16_t*>(nullptr) : it.B, it.C,
             [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
             RK_NPU_FUSE_NONE, nullptr, ws->tb[size_t(i)].get(), false, nullptr, nullptr,
             0, tm, tn, false, 0, 0, 0, 0, 0, 0, false, /*copy_output=*/false,
-            nullptr);
+            nullptr, reuse_b);
         if (rc) return rc;
     }
     int rc = rknpu2_matmul_open::detail::do_submit(
@@ -1401,6 +1402,18 @@ extern "C" int rk_npu_rk3562_f16_chain_ws_run(
                         src + size_t(row) * tb.tile_n, size_t(items[i].N) * sizeof(float));
     }
     return RK_NPU_OK;
+}
+
+extern "C" int rk_npu_rk3562_f16_chain_ws_run(
+    rk_npu_rk3562_f16_chain_ws* ws, const rk_npu_rk3562_f16_chain_item* items,
+    int count) {
+    return chain_ws_run_impl(ws, items, count, false);
+}
+
+extern "C" int rk_npu_rk3562_f16_chain_ws_run_resident_b(
+    rk_npu_rk3562_f16_chain_ws* ws, const rk_npu_rk3562_f16_chain_item* items,
+    int count) {
+    return chain_ws_run_impl(ws, items, count, true);
 }
 
 extern "C" int rk_npu_rk3562_f16_chain_ws_run_dev_c(

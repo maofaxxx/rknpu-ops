@@ -69,6 +69,13 @@ rk_npu_rk3562_f16_chain_ws* rk_npu_rk3562_f16_chain_ws_create(
 int rk_npu_rk3562_f16_chain_ws_run(
     rk_npu_rk3562_f16_chain_ws* ws, const rk_npu_rk3562_f16_chain_item* items,
     int count);
+/* Weight-resident variant.  create() already packed each item's B into its
+ * tile buffer; run only packs A, so items[i].B may be NULL.  Use it for
+ * fixed-weight multi-GEMM (MoE experts, QKV blocks) to avoid re-uploading B
+ * every call.  Shapes must match create. */
+int rk_npu_rk3562_f16_chain_ws_run_resident_b(
+    rk_npu_rk3562_f16_chain_ws* ws, const rk_npu_rk3562_f16_chain_item* items,
+    int count);
 /* Device-output variant: C is an FP32 NPU buffer instead of host memory.  The
  * buffer must hold the plan's padded rows (tile_m * N floats); only the first
  * M rows are meaningful.  A/B are still packed from host.  The caller owns the

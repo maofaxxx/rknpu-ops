@@ -251,7 +251,25 @@ into the next GEMM requires a device-A layout transform, which is the next
 step.
 
 This is the runtime building block for LLM QKV/MoE-style multi-GEMM dispatch
-and for a future cross-op task chain.
+and for a future cross-op task chain.  `rk_npu_rk3562_f16_chain_ws_run_resident_b`
+is the fixed-weight variant: `create` already packed each item's B into its tile
+buffer, so `run` only uploads A and leaves B device-resident (`items[i].B` may
+be NULL).
+
+The workspace wins only when the GEMMs are truly independent and heterogeneous.
+Board results with `K=256`:
+
+| workload | separate | chain | chain + resident B | one wide GEMM |
+|---|---|---|---|---|
+| QKV: 3 x `64x256x256` | 4.72 ms | 1.16 ms | 0.41 ms | 0.22 ms (N=768) |
+| MoE: 4 experts, mixed `M/N` | 5.58 ms | 0.91 ms | 0.38 ms | not mergeable |
+| TSE out_proj: 128 x `21x256x256` | 88.9 ms (batched) | 30.6 ms | 12.5 ms | 2.52 ms (M=2688) |
+
+If the GEMMs share one A or their weights can be concatenated on N, merge them
+into one wide `rk_npu_matmul_f16_device_plan` instead: QKV and TSE-style
+streams are 2-5x faster that way.  Chaining pays off for routed MoE experts or
+multi-branch graphs whose A, B and N differ and cannot be merged without
+padding waste.
 
 ## Attention and KV cache
 
