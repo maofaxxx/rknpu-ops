@@ -127,6 +127,7 @@ Runtime settings are described in [ENV.md](ENV.md) and the operator guides.
 | Legacy INT8 BMM | [rk_npu_matmul.h](include/rk_npu_matmul.h) | Distinct weights per batch item |
 | Add + RMSNorm | [rk_npu_add_rmsnorm_f16.h](include/rk_npu_add_rmsnorm_f16.h) | Fixed shapes: M=1/128, D=4096, eps=1e-5 |
 | ONNX-style LSTM | [rk_npu_lstm_f16.h](include/rk_npu_lstm_f16.h) | RK3562/RK3588; forward/reverse/bidirectional, GEMM-based |
+| Fused 1×1 Conv | [rk_npu_conv1x1_f16.h](include/rk_npu_conv1x1_f16.h) | BN folded into weights, bias + ReLU/Sigmoid/PRelu |
 
 See [API and implementation notes](docs/API.md) for ownership, layouts, tuning,
 compression, execution examples and detailed limits. Experimental private W4
@@ -194,6 +195,19 @@ The gate path uses a 1024-entry tanh table with linear interpolation
 reference; the GEMM path itself is unchanged.  On RK3562, an `S=1, B=6, I=40,
 H=40` cell takes about 0.11 ms and an `S=6, B=1, I=40, H=32` bidirectional cell
 about 0.49 ms in the board test.
+
+## Fused 1×1 convolution
+
+`rk_npu_conv1x1_f16` treats a 1×1 convolution as a GEMM over the H×W pixels
+and keeps the epilogue in the operator instead of forcing callers to stitch
+Conv + BatchNorm + activation by hand.  At creation it folds an optional
+inference BatchNorm into the FP16 weights and FP32 bias; at run time it does
+one NCHW→[H*W,C] transpose, one GEMM and one fused bias/activation pass.
+Supported activations are ReLU, Sigmoid and per-channel PRelu.  RK3562 uses
+the resident packed-B plan, RK3588 uses `rk_npu_mm_run_packed_b_f32` with a
+resident packed weight.  Input is FP16 NCHW and output is FP32 NCHW; batch is
+supported.  The board test covers batch=2, Cin=8, Cout=10, H=1, W=21 with BN
+and PRelu (`max_abs` 1.2e-4, about 0.051 ms/call on RK3562).
 
 ## Attention and KV cache
 

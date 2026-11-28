@@ -99,7 +99,8 @@ set(RK_NPU_SRCS
   src/rk_npu_mm_tune.cpp      # explicit FP16/BF16 complete-call tuning
   src/rk_npu_float_reduce.cpp # device-resident FP16 partial Add tree
   src/rk_npu_add_rmsnorm_f16.cpp
-  src/rk_npu_lstm_f16.cpp)  # GEMM-based LSTM for RK3562 and RK3588
+  src/rk_npu_lstm_f16.cpp
+  src/rk_npu_conv1x1_f16.cpp)  # GEMM-based LSTM / fused 1x1 Conv
 if(NOT RK_NPU_ENABLE_TRACE)
   list(APPEND RK_NPU_SRCS src/rk_npu_trace.cpp)
 endif()
@@ -122,7 +123,8 @@ set(RK_NPU_PUBLIC_HEADERS
   include/rk_npu_mm_gelu.h
   include/rk_npu_mm_tune.h
   include/rk_npu_add_rmsnorm_f16.h
-  include/rk_npu_lstm_f16.h)
+  include/rk_npu_lstm_f16.h
+  include/rk_npu_conv1x1_f16.h)
 
 if(RK_NPU_SOC STREQUAL "rk3562")
   list(APPEND RK_NPU_SRCS src/rk_npu_rk3562.cpp src/rk_npu_rk3562_attention.cpp
@@ -176,6 +178,8 @@ target_link_libraries(demo PRIVATE rk_npu_matmul)
 
 add_executable(test_lstm_f16 tests/test_lstm_f16.cpp)
 target_link_libraries(test_lstm_f16 PRIVATE rk_npu_matmul)
+add_executable(test_conv1x1_f16 tests/test_conv1x1_f16.cpp)
+target_link_libraries(test_conv1x1_f16 PRIVATE rk_npu_matmul)
 
 if(RK_NPU_SOC STREQUAL "rk3562")
   add_executable(test_rk3562_i8 tests/test_rk3562_i8.cpp)
