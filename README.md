@@ -98,8 +98,8 @@ measurement includes transfers and output retrieval.
 
 Original project contributions are licensed under
 [AGPL-3.0-only](LICENSE). See [Third-party notices](THIRD_PARTY_NOTICES.md)
-for upstream attribution, third-party licenses, RKNN capture provenance and
-the unresolved redistribution status of two GEMM adaptations.
+for upstream attribution, third-party licenses and the unresolved
+redistribution status of two GEMM adaptations.
 
 ## References
 
