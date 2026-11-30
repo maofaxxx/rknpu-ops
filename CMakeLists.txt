@@ -37,8 +37,8 @@ if(RK_NPU_ENABLE_TRACE)
 endif()
 
 set(RK_NPU_SOC "rk3588" CACHE STRING "Target Rockchip SoC")
-set_property(CACHE RK_NPU_SOC PROPERTY STRINGS rk3588 rk3562)
-if(NOT RK_NPU_SOC MATCHES "^(rk3588|rk3562)$")
+set_property(CACHE RK_NPU_SOC PROPERTY STRINGS rk3588 rk3562 rk356x)
+if(NOT RK_NPU_SOC MATCHES "^(rk3588|rk3562|rk356x)$")
   message(FATAL_ERROR "Unsupported RK_NPU_SOC: ${RK_NPU_SOC}")
 endif()
 
@@ -128,7 +128,23 @@ set(RK_NPU_PUBLIC_HEADERS
   include/rk_npu_conv1x1_f16.h
   include/rk_npu_gemm_epilogue_f16.h)
 
-if(RK_NPU_SOC STREQUAL "rk3562")
+if(RK_NPU_SOC STREQUAL "rk356x")
+  # RK3566/RK3568: the RK3562 register backend is not compatible.  Start with
+  # the FP16 GEMM plus the generic LSTM / 1x1 / GEMM-epilogue operators.
+  set(RK_NPU_SRCS
+    src/rk_npu_core.cpp
+    src/rk_npu_cpu_kernels.cpp
+    src/rk_npu_lstm_f16.cpp
+    src/rk_npu_conv1x1_f16.cpp
+    src/rk_npu_gemm_epilogue_f16.cpp
+    src/rk_npu_rk356x.cpp
+    src/rk_npu_dw_sep_f16_stub.cpp)
+  list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h
+       include/rk_npu_dw_sep_f16.h)
+  if(NOT RK_NPU_ENABLE_TRACE)
+    list(APPEND RK_NPU_SRCS src/rk_npu_trace.cpp)
+  endif()
+elseif(RK_NPU_SOC STREQUAL "rk3562")
   list(APPEND RK_NPU_SRCS src/rk_npu_rk3562.cpp src/rk_npu_rk3562_attention.cpp
        src/rk_npu_rk3562_linear.cpp
        src/rk_npu_rk3562_ops.cpp
@@ -159,6 +175,9 @@ set_target_properties(rk_npu_matmul_static PROPERTIES OUTPUT_NAME rk_npu_matmul)
 if(RK_NPU_SOC STREQUAL "rk3562")
   target_compile_definitions(rk_npu_matmul PRIVATE RK_NPU_SOC_RK3562=1)
   target_compile_definitions(rk_npu_matmul_static PRIVATE RK_NPU_SOC_RK3562=1)
+elseif(RK_NPU_SOC STREQUAL "rk356x")
+  target_compile_definitions(rk_npu_matmul PRIVATE RK_NPU_SOC_RK356X=1)
+  target_compile_definitions(rk_npu_matmul_static PRIVATE RK_NPU_SOC_RK356X=1)
 endif()
 target_compile_options(rk_npu_matmul_static PRIVATE ${RK_NPU_AARCH64_FP16_FLAGS})
 target_link_libraries(rk_npu_matmul_static PUBLIC OpenMP::OpenMP_CXX Threads::Threads)
@@ -212,6 +231,11 @@ add_executable(test_gemm_sigmoid tests/test_gemm_sigmoid.cpp)
 target_link_libraries(test_gemm_sigmoid PRIVATE rk_npu_matmul)
 add_executable(test_lstm_cell tests/test_lstm_cell.cpp)
 target_link_libraries(test_lstm_cell PRIVATE rk_npu_matmul)
+
+if(RK_NPU_SOC STREQUAL "rk356x")
+  add_executable(test_rk356x_matmul tests/test_rk356x_matmul.cpp)
+  target_link_libraries(test_rk356x_matmul PRIVATE rk_npu_matmul)
+endif()
 
 if(RK_NPU_SOC STREQUAL "rk3562")
   add_executable(test_rk3562_i8 tests/test_rk3562_i8.cpp)

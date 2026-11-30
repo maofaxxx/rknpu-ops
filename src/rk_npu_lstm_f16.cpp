@@ -2,7 +2,7 @@
 #include "rk_npu_fast_math.h"
 #include "rk_npu_half_bits.h"
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
 #include "rk_npu_rk3562.h"
 #else
 #include "rk_npu_mm.h"
@@ -30,7 +30,7 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
 }
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
 rk_npu_rk3562_gemm_plan* make_plan(rk_npu_iommu_domain* domain, int M, int N, int K,
                                    int dynamic_b = 0) {
     rk_npu_rk3562_gemm_config cfg{};
@@ -90,7 +90,7 @@ struct rk_npu_lstm_f16 {
     std::vector<uint16_t> w_rec;  /* [D][H][4H] */
     std::vector<float> bias;      /* [D][4H]    */
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     std::vector<rk_npu_rk3562_gemm_plan*> in_plan;
     std::vector<rk_npu_rk3562_gemm_plan*> rec_plan;
     std::vector<rk_npu_rk3562_gemm_plan*> s1_plan;
@@ -131,11 +131,16 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
     if (!l) return nullptr;
     l->cfg = *config;
     l->dirs = config->direction == RK_NPU_LSTM_BIDIRECTIONAL ? 2 : 1;
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     /* A bidirectional cell batches both directions in one GEMM submit.  The
      * plan API is used because the standalone batched entry point rebuilds
-     * its workspace on every call. */
+     * its workspace on every call.  RK356x has no batched-plan path yet, so
+     * each direction gets its own plan. */
+#ifdef RK_NPU_SOC_RK356X
+    l->batched = false;
+#else
     l->batched = l->dirs == 2;
+#endif
 #endif
     l->domain = domain;
 
@@ -147,7 +152,7 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
         l->w_in.resize(in_elems);
         l->w_rec.resize(rec_elems);
         l->bias.assign(D * H4, 0.0f);
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
         l->in_plan.assign(D, nullptr);
         l->rec_plan.assign(D, nullptr);
 #else
@@ -186,7 +191,7 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
             for (size_t k = 0; k < l->w_rec_t.size(); ++k)
                 l->w_rec_t[k] = half_to_float(l->w_rec[k]);
         }
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
         if (l->fused) {
             l->w_s1.resize(D * size_t(I + H) * H4);
             l->a_s1.resize(D * Bt * size_t(I + H));
@@ -261,7 +266,7 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
         l->c.resize(D * Bt * H);
         l->hn.resize(D * Bt * H);
         l->cn.resize(D * Bt * H);
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
         /* Bidirectional S>1: the two directions' recurrent weights stay
          * resident in one 2-item chain, so each step is one submit without
          * re-staging B. */
@@ -318,7 +323,7 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
         for (int s = 0; s < S; ++s) {
             const double tr = now_ms();
             for (int d = 0; d < l->dirs; ++d) {
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
                 uint16_t* a = l->a_s1.data() + size_t(d) * a_stride;
 #else
                 float* a = l->a_s1_32.data() + size_t(d) * a_stride;
@@ -326,7 +331,7 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
                 const bool rev = reverse_only || (bidir && d == 1);
                 const int t = rev ? S - 1 - s : s;
                 for (int b = 0; b < Bt; ++b) {
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
                     std::memcpy(a + size_t(b) * (I + H),
                                 X + (size_t(t) * Bt + b) * I, size_t(I) * 2);
                     for (int j = 0; j < H; ++j)
@@ -342,7 +347,7 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
 #endif
                 }
             }
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
             int rc;
             if (l->dirs == 2) {
                 rk_npu_rk3562_gemm_layout layout{};
@@ -410,7 +415,7 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
         }
     }
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     {
         int rc;
         if (l->in_ws) {
@@ -467,7 +472,7 @@ extern "C" int rk_npu_lstm_f16_run(rk_npu_lstm_f16* l, const uint16_t* X,
     float* cn = l->cn.data();
     for (int s = 0; s < S; ++s) {
         const double tr = now_ms();
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
         int rc = 0;
         if (l->cpu_rec) {
             for (int d = 0; d < l->dirs; ++d)
@@ -588,7 +593,7 @@ extern "C" void rk_npu_lstm_f16_get_stats(const rk_npu_lstm_f16* l,
 
 extern "C" void rk_npu_lstm_f16_free(rk_npu_lstm_f16* l) {
     if (!l) return;
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     if (l->in_ws) rk_npu_rk3562_f16_chain_ws_free(l->in_ws);
     if (l->rec_ws) rk_npu_rk3562_f16_chain_ws_free(l->rec_ws);
     for (auto* p : l->in_plan)

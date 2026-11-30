@@ -2,7 +2,7 @@
 #include "rk_npu_fast_math.h"
 #include "rk_npu_half_bits.h"
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
 #include "rk_npu_rk3562.h"
 #else
 #include "rk_npu_mm.h"
@@ -17,7 +17,7 @@ using rknpu2_matmul_open::bits::half_to_float;
 
 namespace {
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
 rk_npu_rk3562_gemm_plan* make_plan(rk_npu_iommu_domain* domain, int M, int N, int K) {
     rk_npu_rk3562_gemm_config cfg{};
     cfg.M = M;
@@ -82,7 +82,7 @@ struct rk_npu_gemm_epilogue_f16 {
     rk_npu_gemm_epilogue_config cfg{};
     std::vector<float> bias;
     std::vector<float> slope;
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     rk_npu_rk3562_gemm_plan* plan = nullptr;
     std::vector<float> c;
 #else
@@ -111,7 +111,7 @@ extern "C" rk_npu_gemm_epilogue_f16* rk_npu_gemm_epilogue_f16_create(
         if (weights->bias) op->bias.assign(weights->bias, weights->bias + N);
         if (config->act == RK_NPU_GEMM_ACT_PRELU)
             op->slope.assign(weights->prelu_slope, weights->prelu_slope + N);
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
         op->plan = make_plan(domain, M, N, K);
         if (!op->plan || rk_npu_rk3562_gemm_plan_pack_b(op->plan, weights->B))
             throw std::bad_alloc();
@@ -132,7 +132,7 @@ extern "C" int rk_npu_gemm_epilogue_f16_run(rk_npu_gemm_epilogue_f16* op,
                                             const uint16_t* A, float* C) {
     if (!op || !A || !C) return RK_NPU_ERR_PARAM;
     const int M = op->cfg.M, N = op->cfg.N, K = op->cfg.K;
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     int rc = rk_npu_rk3562_gemm_plan_run(op->plan, M, A, op->c.data());
 #else
     for (size_t i = 0; i < op->a32.size(); ++i) op->a32[i] = half_to_float(A[i]);
@@ -152,7 +152,7 @@ extern "C" int rk_npu_gemm_epilogue_f16_run(rk_npu_gemm_epilogue_f16* op,
 
 extern "C" void rk_npu_gemm_epilogue_f16_free(rk_npu_gemm_epilogue_f16* op) {
     if (!op) return;
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     if (op->plan) rk_npu_rk3562_gemm_plan_free(op->plan);
 #else
     free_slot(op->slot);

@@ -3,7 +3,7 @@
 #include "rk_npu_half_bits.h"
 #include "rk_npu_internal.h"
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
 #include "rk_npu_rk3562.h"
 #else
 #include "rk_npu_mm.h"
@@ -20,7 +20,7 @@ using rknpu2_matmul_open::bits::half_to_float;
 
 namespace {
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
 rk_npu_rk3562_gemm_plan* make_plan(rk_npu_iommu_domain* domain, int M, int N, int K) {
     rk_npu_rk3562_gemm_config cfg{};
     cfg.M = M;
@@ -70,7 +70,7 @@ struct rk_npu_conv1x1_f16 {
     std::vector<uint16_t> b;  /* [Cin][Cout] */
     std::vector<float> bias;  /* [Cout] */
     std::vector<float> slope; /* [Cout] */
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     rk_npu_ctx* ctx = nullptr;
     rk_npu_rk3562_gemm_plan* plan = nullptr;
     std::vector<uint16_t> a16;
@@ -101,7 +101,7 @@ extern "C" rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
     auto* op = new (std::nothrow) rk_npu_conv1x1_f16();
     if (!op) return nullptr;
     op->cfg = *config;
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     op->ctx = domain->ctx;
 #endif
 
@@ -124,7 +124,7 @@ extern "C" rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
             }
         }
 
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
         op->plan = make_plan(domain, int(rows), M, C);
         if (!op->plan || rk_npu_rk3562_gemm_plan_pack_b(op->plan, op->b.data()))
             throw std::bad_alloc();
@@ -151,7 +151,7 @@ extern "C" int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
     const size_t rows = size_t(N) * hw;
 
     /* NCHW -> [rows][C] for the GEMM.  The 1x1 kernel has no padding. */
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     for (int n = 0; n < N; ++n)
         for (size_t i = 0; i < hw; ++i)
             for (int c = 0; c < C; ++c)
@@ -199,11 +199,11 @@ extern "C" int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
             float* dst = output + (size_t(n) * M + m) * hw;
             const float b = op->bias[size_t(m)];
             const float s = op->slope.empty() ? 0.0f : op->slope[size_t(m)];
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
             const float* src = simple ? cdata + size_t(n) * hw * tn + m : nullptr;
 #endif
             for (size_t i = 0; i < hw; ++i) {
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
                 float v;
                 if (simple) {
                     v = src[i * tn] + b;
@@ -235,7 +235,7 @@ extern "C" int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
 
 extern "C" void rk_npu_conv1x1_free(rk_npu_conv1x1_f16* op) {
     if (!op) return;
-#ifdef RK_NPU_SOC_RK3562
+#if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     if (op->plan) rk_npu_rk3562_gemm_plan_free(op->plan);
 #else
     free_slot(op->slot);
