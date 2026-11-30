@@ -134,47 +134,75 @@ int submit_body(rk_npu_rk3562_gemm_plan* p, std::vector<uint64_t>& body) {
     return d::do_submit(p->ctx->fd, p->task.obj_addr, 1, 0, 6000, true);
 }
 
-/* Run one MxN tile with K tiles, accumulating in FP32.  The caller's output
- * is row-major; the DPU writes a two-element gap after each N run. */
-int run_tile(rk_npu_rk3562_gemm_plan* p, int rows, const uint16_t* a, size_t lda,
-             float* out, size_t ldc, int b_block, bool device_out, size_t row_off = 0) {
+/* Run all M chunks and K tiles in one PC submit.  Each body has its own A and
+ * C tile; K tiles are accumulated in FP32 on the host. */
+int run_plan_tiles(rk_npu_rk3562_gemm_plan* p, int M, const uint16_t* a,
+                   size_t lda, float* out, size_t ldc, int b_block,
+                   bool device_out, size_t row_off = 0) {
     const size_t m = p->tile_m;
     const size_t n = p->tile_n;
     const size_t k = p->tile_k;
-    std::vector<float> accum(size_t(rows) * n, 0.0f);
-    std::vector<uint64_t> body;
-    for (size_t kt = 0; kt < p->k_tiles; ++kt) {
-        auto* dst = static_cast<uint16_t*>(p->a.vaddr);
-        std::memset(dst, 0, p->a.size);
-        for (size_t r = 0; r < size_t(rows); ++r) {
+    const size_t chunks = (size_t(M) + m - 1) / m;
+    const size_t a_tile_elems = m * k;
+    const size_t c_tile_elems = m * (n + 2);
+    std::vector<std::vector<uint64_t>> bodies;
+    bodies.reserve(chunks * p->k_tiles);
+    std::vector<int> base;
+    base.reserve(chunks * p->k_tiles);
+
+    auto* a_all = static_cast<uint16_t*>(p->a.vaddr);
+    std::memset(a_all, 0, p->a.size);
+    for (size_t ci = 0; ci < chunks; ++ci) {
+        const size_t rows = std::min(m, size_t(M) - ci * m);
+        for (size_t kt = 0; kt < p->k_tiles; ++kt) {
+            const size_t body_idx = ci * p->k_tiles + kt;
+            auto* dst = a_all + body_idx * a_tile_elems;
             const size_t src_k = kt * k;
-            for (size_t c = 0; c < k; ++c) {
-                const size_t col = src_k + c;
-                dst[r * k + c] = col < size_t(p->K) ? a[r * lda + col] : uint16_t(0);
-            }
+            for (size_t r = 0; r < rows; ++r)
+                for (size_t c = 0; c < k; ++c) {
+                    const size_t col = src_k + c;
+                    dst[r * k + c] = col < size_t(p->K)
+                        ? a[(ci * m + r) * lda + col] : uint16_t(0);
+                }
+            const uint64_t b_dma = p->b.dma_addr +
+                (size_t(b_block) * p->k_tiles + kt) * b_block_bytes(n, k);
+            std::vector<uint64_t> body;
+            patch_body(body, m, n, k,
+                       uint32_t(p->a.dma_addr + body_idx * a_tile_elems * 2),
+                       uint32_t(b_dma),
+                       uint32_t(p->c.dma_addr + body_idx * c_tile_elems * 4));
+            bodies.push_back(std::move(body));
         }
-        int rc = rk_npu_mem_sync(p->ctx, &p->a, RK_NPU_SYNC_TO_DEVICE);
-        if (rc) return rc;
-        const uint64_t b_dma = p->b.dma_addr +
-            (size_t(b_block) * p->k_tiles + kt) * b_block_bytes(n, k);
-        patch_body(body, m, n, k, uint32_t(p->a.dma_addr),
-                   uint32_t(b_dma), uint32_t(p->c.dma_addr));
+    }
+    int rc = rk_npu_mem_sync(p->ctx, &p->a, RK_NPU_SYNC_TO_DEVICE);
+    if (rc) return rc;
+    for (auto& body : bodies) {
         rc = submit_body(p, body);
         if (rc) return rc;
-        rc = rk_npu_mem_sync(p->ctx, &p->c, RK_NPU_SYNC_FROM_DEVICE);
-        if (rc) return rc;
-        const auto* c = static_cast<const float*>(p->c.vaddr);
-        for (size_t r = 0; r < size_t(rows); ++r)
-            for (size_t col = 0; col < n; ++col)
-                accum[r * n + col] += c[r * (n + 2) + col];
+    }
+    rc = rk_npu_mem_sync(p->ctx, &p->c, RK_NPU_SYNC_FROM_DEVICE);
+    if (rc) return rc;
+
+    std::vector<float> accum(size_t(M) * n);
+    const auto* c = static_cast<const float*>(p->c.vaddr);
+    for (size_t ci = 0; ci < chunks; ++ci) {
+        const size_t rows = std::min(m, size_t(M) - ci * m);
+        std::fill(accum.begin() + ci * m * n, accum.begin() + (ci * m + rows) * n, 0.0f);
+        for (size_t kt = 0; kt < p->k_tiles; ++kt) {
+            const size_t body_idx = ci * p->k_tiles + kt;
+            const auto* tile = c + body_idx * c_tile_elems;
+            for (size_t r = 0; r < rows; ++r)
+                for (size_t col = 0; col < n; ++col)
+                    accum[(ci * m + r) * n + col] += tile[r * (n + 2) + col];
+        }
     }
     if (device_out) {
         auto* norm = static_cast<float*>(p->cnorm.vaddr);
-        for (size_t r = 0; r < size_t(rows); ++r)
+        for (size_t r = 0; r < size_t(M); ++r)
             std::memcpy(norm + (row_off + r) * n, accum.data() + r * n, n * sizeof(float));
         return rk_npu_mem_sync(p->ctx, &p->cnorm, RK_NPU_SYNC_TO_DEVICE);
     }
-    for (size_t r = 0; r < size_t(rows); ++r)
+    for (size_t r = 0; r < size_t(M); ++r)
         std::memcpy(out + r * ldc, accum.data() + r * n, n * sizeof(float));
     return RK_NPU_OK;
 }
@@ -202,16 +230,19 @@ extern "C" rk_npu_rk3562_gemm_plan* rk_npu_rk3562_gemm_plan_create_ex(
     p->k_tiles = (size_t(p->K_pad) + p->tile_k - 1) / p->tile_k;
     if (p->tile_n < size_t(p->N)) { delete p; return nullptr; }
 
-    const size_t a_bytes = p->tile_m * p->tile_k * 2;
+    const size_t max_bodies = p->m_tiles * p->k_tiles;
+    const size_t a_bytes = max_bodies * p->tile_m * p->tile_k * 2;
     const size_t b_bytes = p->b_blocks * p->k_tiles * b_block_bytes(p->tile_n, p->tile_k);
-    const size_t c_bytes = p->tile_m * (p->tile_n + 2) * sizeof(float);
+    const size_t c_bytes = max_bodies * p->tile_m * (p->tile_n + 2) * sizeof(float);
     const size_t norm_bytes = size_t(p->M) * p->tile_n * sizeof(float);
+    const size_t cmd_bytes = std::max<size_t>(4096, max_bodies * (113 + 4) * 8 + 1024);
+    const size_t task_bytes = std::max<size_t>(4096, max_bodies * sizeof(rknpu_task) + 1024);
     int rc = rk_npu_mem_alloc(domain, a_bytes, RK_NPU_MEM_DATA_DEFAULT, &p->a);
     if (!rc) rc = rk_npu_mem_alloc(domain, b_bytes, RK_NPU_MEM_DATA_DEFAULT, &p->b);
     if (!rc) rc = rk_npu_mem_alloc(domain, c_bytes, RK_NPU_MEM_DATA_DEFAULT, &p->c);
     if (!rc) rc = rk_npu_mem_alloc(domain, norm_bytes, RK_NPU_MEM_DATA_DEFAULT, &p->cnorm);
-    if (!rc) rc = rk_npu_mem_alloc(domain, 4096, RK_NPU_MEM_DATA_DEFAULT, &p->cmd);
-    if (!rc) rc = rk_npu_mem_alloc(domain, 4096, RK_NPU_MEM_TASK_PAGED, &p->task);
+    if (!rc) rc = rk_npu_mem_alloc(domain, cmd_bytes, RK_NPU_MEM_DATA_DEFAULT, &p->cmd);
+    if (!rc) rc = rk_npu_mem_alloc(domain, task_bytes, RK_NPU_MEM_TASK_PAGED, &p->task);
     if (rc) {
         if (p->a.handle) rk_npu_mem_free(p->ctx, &p->a);
         if (p->b.handle) rk_npu_mem_free(p->ctx, &p->b);
@@ -280,24 +311,13 @@ extern "C" int rk_npu_rk3562_gemm_plan_pack_b(rk_npu_rk3562_gemm_plan* p,
 extern "C" int rk_npu_rk3562_gemm_plan_run(rk_npu_rk3562_gemm_plan* p, int M,
                                            const uint16_t* a, float* c) {
     if (!p || !a || !c || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
-    for (size_t m0 = 0; m0 < size_t(M); m0 += p->tile_m) {
-        const size_t rows = std::min(p->tile_m, size_t(M) - m0);
-        int rc = run_tile(p, int(rows), a + m0 * p->K, p->K, c + m0 * p->N,
-                          p->N, 0, false);
-        if (rc) return rc;
-    }
-    return RK_NPU_OK;
+    return run_plan_tiles(p, M, a, p->K, c, p->N, 0, false);
 }
 
 extern "C" int rk_npu_rk3562_gemm_plan_run_device(rk_npu_rk3562_gemm_plan* p, int M,
                                                    const uint16_t* a) {
     if (!p || !a || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
-    for (size_t m0 = 0; m0 < size_t(M); m0 += p->tile_m) {
-        const size_t rows = std::min(p->tile_m, size_t(M) - m0);
-        int rc = run_tile(p, int(rows), a + m0 * p->K, p->K, nullptr, 0, 0, true, m0);
-        if (rc) return rc;
-    }
-    return RK_NPU_OK;
+    return run_plan_tiles(p, M, a, p->K, nullptr, 0, 0, true);
 }
 
 extern "C" const rk_npu_mem* rk_npu_rk3562_gemm_plan_output_mem(
@@ -321,8 +341,8 @@ extern "C" int rk_npu_rk3562_gemm_run_host_ex(
     for (int batch = 0; batch < layout->batches; ++batch) {
         const uint16_t* ab = a + size_t(batch) * layout->a_batch_stride;
         float* cb = c + size_t(batch) * layout->c_batch_stride;
-        rc = run_tile(p, M, ab, p->K, cb, size_t(layout->ldc ? layout->ldc : p->N),
-                      batch, false);
+        rc = run_plan_tiles(p, M, ab, p->K, cb,
+                            size_t(layout->ldc ? layout->ldc : p->N), batch, false);
         if (rc) return rc;
     }
     return RK_NPU_OK;
