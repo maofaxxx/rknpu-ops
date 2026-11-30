@@ -370,6 +370,7 @@ int rk_npu_rk3562_gemm_plan_run_device(rk_npu_rk3562_gemm_plan* plan, int M,
 /* RK356x: write row-major FP16 C directly from the DPU. */
 int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* plan, int M,
                                     const uint16_t* a, uint16_t* c);
+void rk_npu_rk3562_gemm_plan_set_relu(rk_npu_rk3562_gemm_plan* plan, int enable);
 /* Experimental: build the plan body without submitting, for mixed PC chains. */
 int rk_npu_rk3562_gemm_plan_capture_body(
     rk_npu_rk3562_gemm_plan* plan, int M, const uint16_t* a,
