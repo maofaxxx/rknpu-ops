@@ -63,6 +63,11 @@ rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
 int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
                        float* output);
 
+/* Same, but writes FP16 NCHW.  Bias is folded into the GEMM; ReLU is fused in
+ * the DPU, other activations are applied on CPU from the FP16 tile. */
+int rk_npu_conv1x1_run_h(rk_npu_conv1x1_f16* op, const uint16_t* input,
+                         uint16_t* output);
+
 void rk_npu_conv1x1_free(rk_npu_conv1x1_f16* op);
 
 #ifdef __cplusplus

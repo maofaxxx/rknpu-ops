@@ -73,7 +73,11 @@ struct rk_npu_conv1x1_f16 {
 #if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     rk_npu_ctx* ctx = nullptr;
     rk_npu_rk3562_gemm_plan* plan = nullptr;
+    rk_npu_rk3562_gemm_plan* plan_h = nullptr;
     std::vector<uint16_t> a16;
+    std::vector<uint16_t> b_h;   /* [(Cin+1)][Cout], last row = bias */
+    std::vector<uint16_t> a16_h; /* [rows][Cin+1], last col = 1 */
+    std::vector<uint16_t> c16;   /* [rows][Cout] FP16 */
 #else
     MmSlot slot;
     std::vector<float> a32;
@@ -135,6 +139,22 @@ extern "C" rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
         op->a32.resize(size_t(rows) * C);
 #endif
         op->c.resize(size_t(rows) * M);
+        /* FP16 path: fold bias into an extra K row and let the DPU write
+         * FP16 C.  ReLU stays in the DPU; the other activations run on CPU
+         * from the FP16 tile (still no FP32 C round-trip). */
+        op->b_h.resize(size_t(C + 1) * M);
+        for (int c = 0; c < C; ++c)
+            std::memcpy(op->b_h.data() + size_t(c) * M,
+                        op->b.data() + size_t(c) * M, size_t(M) * sizeof(uint16_t));
+        for (int m = 0; m < M; ++m)
+            op->b_h[size_t(C) * M + m] = float_to_half(op->bias[size_t(m)]);
+        op->plan_h = make_plan(domain, int(rows), M, C + 1);
+        if (!op->plan_h || rk_npu_rk3562_gemm_plan_pack_b(op->plan_h, op->b_h.data()))
+            throw std::bad_alloc();
+        if (config->act == RK_NPU_CONV1X1_ACT_RELU)
+            rk_npu_rk3562_gemm_plan_set_relu(op->plan_h, 1);
+        op->a16_h.resize(size_t(rows) * (C + 1));
+        op->c16.resize(size_t(rows) * M);
     } catch (...) {
         rk_npu_conv1x1_free(op);
         return nullptr;
@@ -233,10 +253,47 @@ extern "C" int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
     return RK_NPU_OK;
 }
 
+extern "C" int rk_npu_conv1x1_run_h(rk_npu_conv1x1_f16* op, const uint16_t* input,
+                                    uint16_t* output) {
+#if !defined(RK_NPU_SOC_RK3562) && !defined(RK_NPU_SOC_RK356X)
+    (void)op; (void)input; (void)output;
+    return RK_NPU_ERR_PARAM;
+#else
+    if (!op || !input || !output || !op->plan_h) return RK_NPU_ERR_PARAM;
+    const int N = op->cfg.batch, C = op->cfg.channels_in, M = op->cfg.channels_out;
+    const size_t hw = size_t(op->cfg.height) * op->cfg.width;
+    for (int n = 0; n < N; ++n)
+        for (size_t i = 0; i < hw; ++i) {
+            uint16_t* dst = op->a16_h.data() + (size_t(n) * hw + i) * (C + 1);
+            for (int c = 0; c < C; ++c)
+                dst[c] = input[(size_t(n) * C + c) * hw + i];
+            dst[C] = float_to_half(1.0f);
+        }
+    int rc = rk_npu_rk3562_gemm_plan_run_f16(op->plan_h, int(size_t(N) * hw),
+                                              op->a16_h.data(), op->c16.data());
+    if (rc) return rc;
+    for (int n = 0; n < N; ++n)
+        for (int m = 0; m < M; ++m) {
+            uint16_t* dst = output + (size_t(n) * M + m) * hw;
+            const float s = op->slope.empty() ? 0.0f : op->slope[size_t(m)];
+            for (size_t i = 0; i < hw; ++i) {
+                float v = half_to_float(op->c16[(size_t(n) * hw + i) * M + size_t(m)]);
+                if (op->cfg.act == RK_NPU_CONV1X1_ACT_SIGMOID)
+                    v = rknpu2_matmul_open::fastmath::sigmoid_approx(v);
+                else if (op->cfg.act == RK_NPU_CONV1X1_ACT_PRELU)
+                    v = v >= 0.0f ? v : v * s;
+                dst[i] = float_to_half(v);
+            }
+        }
+    return RK_NPU_OK;
+#endif
+}
+
 extern "C" void rk_npu_conv1x1_free(rk_npu_conv1x1_f16* op) {
     if (!op) return;
 #if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     if (op->plan) rk_npu_rk3562_gemm_plan_free(op->plan);
+    if (op->plan_h) rk_npu_rk3562_gemm_plan_free(op->plan_h);
 #else
     free_slot(op->slot);
 #endif

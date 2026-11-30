@@ -87,6 +87,7 @@ struct rk_npu_rk3562_gemm_plan {
     size_t m_tiles = 0, n_tiles = 0, k_tiles = 0;
     int dynamic_b = 0;
     bool half_output = false;
+    bool dpu_relu = false;
     size_t b_blocks = 1;
     rk_npu_mem a{}, b{}, c{}, cnorm{}, cmd{}, task{};
     std::vector<uint64_t> base_body;
@@ -95,7 +96,8 @@ struct rk_npu_rk3562_gemm_plan {
 namespace {
 
 void patch_body(std::vector<uint64_t>& body, size_t m, size_t n, size_t k,
-                uint32_t a_dma, uint32_t b_dma, uint32_t c_dma, bool half = false) {
+                uint32_t a_dma, uint32_t b_dma, uint32_t c_dma, bool half = false,
+                bool relu = false) {
     body.assign(kBaseBody, kBaseBody + 113);
     set_reg(body, 0x0201, 0x1010, uint32_t(16 * std::min<size_t>(m, 18)));
     set_reg(body, 0x0201, 0x1020, 0x10000u | uint32_t(m));
@@ -131,6 +133,7 @@ void patch_body(std::vector<uint64_t>& body, size_t m, size_t n, size_t k,
         set_reg(body, 0x1001, 0x4050, 0x126u);
         set_reg(body, 0x1001, 0x40c0, 64u * groups);
     }
+    if (relu) set_reg(body, 0x1001, 0x4040, 0x12u);
 }
 
 int submit_body(rk_npu_rk3562_gemm_plan* p, std::vector<uint64_t>& body) {
@@ -218,8 +221,9 @@ int run_plan_tiles(rk_npu_rk3562_gemm_plan* p, int M, const uint16_t* a,
             std::memcpy(norm + (row_off + r) * n, accum.data() + r * n, n * sizeof(float));
         return rk_npu_mem_sync(p->ctx, &p->cnorm, RK_NPU_SYNC_TO_DEVICE);
     }
+    const size_t cols = std::min(n, size_t(p->N));
     for (size_t r = 0; r < size_t(M); ++r)
-        std::memcpy(out + r * ldc, accum.data() + r * n, n * sizeof(float));
+        std::memcpy(out + r * ldc, accum.data() + r * n, cols * sizeof(float));
     return RK_NPU_OK;
 }
 
@@ -336,6 +340,10 @@ extern "C" int rk_npu_rk3562_gemm_plan_run_device(rk_npu_rk3562_gemm_plan* p, in
     return run_plan_tiles(p, M, a, p->K, nullptr, 0, 0, true);
 }
 
+extern "C" void rk_npu_rk3562_gemm_plan_set_relu(rk_npu_rk3562_gemm_plan* p, int on) {
+    if (p) p->dpu_relu = on != 0;
+}
+
 extern "C" int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* p, int M,
                                                 const uint16_t* a, uint16_t* c) {
     if (!p || !a || !c || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
@@ -358,7 +366,7 @@ extern "C" int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* p, int M
             if (rc) return rc;
             const uint64_t b_dma = p->b.dma_addr + kt * b_block_bytes(n, k);
             patch_body(body, m, n, k, uint32_t(p->a.dma_addr),
-                       uint32_t(b_dma), uint32_t(p->c.dma_addr), true);
+                       uint32_t(b_dma), uint32_t(p->c.dma_addr), true, p->dpu_relu);
             rc = submit_body(p, body);
             if (rc) return rc;
             rc = rk_npu_mem_sync(p->ctx, &p->c, RK_NPU_SYNC_FROM_DEVICE);
@@ -369,8 +377,9 @@ extern "C" int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* p, int M
                     accum[r * n + col] += half_to_float(
                         ch[(col / 4) * m * 4 + r * 4 + col % 4]);
         }
+        const size_t cols = std::min(n, size_t(p->N));
         for (size_t r = 0; r < rows; ++r)
-            for (size_t col = 0; col < n; ++col)
+            for (size_t col = 0; col < cols; ++col)
                 c[(m0 + r) * p->N + col] =
                     rknpu2_matmul_open::bits::float_to_half(accum[r * n + col]);
     }
