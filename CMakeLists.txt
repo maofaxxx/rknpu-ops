@@ -133,9 +133,11 @@ if(RK_NPU_SOC STREQUAL "rk3562")
        src/rk_npu_rk3562_linear.cpp
        src/rk_npu_rk3562_ops.cpp
        src/rk_npu_rk3562_gdn.cpp
-       src/rk_npu_rk3562_tsa.cpp)
+       src/rk_npu_rk3562_tsa.cpp
+       src/rk_npu_dw_sep_f16.cpp)
   list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h
-       include/rk_npu_rk3562_ops.h)
+       include/rk_npu_rk3562_ops.h
+       include/rk_npu_dw_sep_f16.h)
 else()
   list(APPEND RK_NPU_SRCS src/rk_npu_device_plan_generic.cpp)
 endif()
@@ -182,6 +184,12 @@ add_executable(test_lstm_f16 tests/test_lstm_f16.cpp)
 target_link_libraries(test_lstm_f16 PRIVATE rk_npu_matmul)
 add_executable(test_conv1x1_f16 tests/test_conv1x1_f16.cpp)
 target_link_libraries(test_conv1x1_f16 PRIVATE rk_npu_matmul)
+if(RK_NPU_SOC STREQUAL "rk3562")
+  add_executable(test_dw_sep_f16 tests/test_dw_sep_f16.cpp)
+  target_link_libraries(test_dw_sep_f16 PRIVATE rk_npu_matmul)
+  add_executable(test_dw_sep_gen tests/test_dw_sep_gen.cpp)
+  target_link_libraries(test_dw_sep_gen PRIVATE rk_npu_matmul)
+endif()
 add_executable(test_gemm_epilogue_f16 tests/test_gemm_epilogue_f16.cpp)
 target_link_libraries(test_gemm_epilogue_f16 PRIVATE rk_npu_matmul)
 add_executable(test_gemm_chain tests/test_gemm_chain.cpp)
