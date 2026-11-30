@@ -76,6 +76,20 @@ int rk_npu_rk3562_lstm_cell_f16_device(
     const uint16_t* a, const rk_npu_mem* c_in, const rk_npu_mem* c_out,
     const rk_npu_mem* h_out);
 
+/* Reusable form of the one-submit cell for M=1. The GEMM plan and device buffers
+ * must outlive the op. Reserve the GEMM plan exclusively for this op while
+ * it is running. The caller owns I/O synchronization. Each run stages a
+ * new host A; c_in/c_out/h_out remain bound to their original device addresses.
+ * c_in and c_out may be the same buffer for sequential state updates.
+ * The op is not safe for concurrent use. */
+typedef struct rk_npu_rk3562_lstm_cell_op rk_npu_rk3562_lstm_cell_op;
+rk_npu_rk3562_lstm_cell_op* rk_npu_rk3562_lstm_cell_op_create(
+    rk_npu_iommu_domain* domain, rk_npu_rk3562_gemm_plan* plan, int M,
+    const rk_npu_mem* c_in, const rk_npu_mem* c_out,
+    const rk_npu_mem* h_out);
+int rk_npu_rk3562_lstm_cell_op_run(rk_npu_rk3562_lstm_cell_op* op, const uint16_t* a);
+void rk_npu_rk3562_lstm_cell_op_free(rk_npu_rk3562_lstm_cell_op* op);
+
 /* SiLU: x / (1 + exp(-x)); SwiGLU: silu(gate) * up with [rows, 2*width]
  * gate columns followed by up columns. */
 int rk_npu_rk3562_silu_f16(rk_npu_iommu_domain* domain, int count,

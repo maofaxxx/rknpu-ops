@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <chrono>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -21,8 +23,11 @@ int main(int argc, char** argv) {
     rk_npu_iommu_domain* dom = rk_npu_iommu_domain_create(ctx, 0);
     if (!dom) { std::printf("domain failed\n"); return 2; }
 
-    const int H = 32, I = 40, Kpad = 512, N = 2048;
-    const int Kreal = I + H;  /* bias row is 511 */
+    const int H = 32, I = 40, N = 2048;
+    const int Kpad = argc > 2 && std::strcmp(argv[2], "compact") == 0
+        ? ((I + H + 1 + 31) / 32) * 32 : 512;
+    std::printf("gate projection M=1 K=%d N=%d\n", Kpad, N);
+    const int Kreal = I + H;  /* bias occupies the last padded row. */
     std::mt19937 rng(11);
     std::uniform_real_distribution<float> d(-0.25f, 0.25f);
 
@@ -119,9 +124,79 @@ int main(int argc, char** argv) {
                        (t1.tv_nsec - t0.tv_nsec) / 1e6) / loops;
     std::printf("cell build+submit %.3f ms/call\n", ms);
 
+    auto* reusable = rk_npu_rk3562_lstm_cell_op_create(dom, plan, 1, &c_in, &c_in, &h_out);
+    if (!reusable) { std::printf("reusable cell create failed\n"); return 4; }
+    std::memcpy(c_out.vaddr, c_in.vaddr, 512 * sizeof(uint16_t));
+    if (rk_npu_mem_sync(ctx, &c_out, RK_NPU_SYNC_TO_DEVICE)) return 4;
+    using Clock = std::chrono::steady_clock;
+    constexpr int CompareSteps = 12;
+    constexpr int TimedSteps = 100;
+    std::vector<float> h_ref = h0, c_ref = c0, next_h(H);
+    std::vector<uint16_t> actual_c(H), actual_h(H);
+    double call_us = 0, sequence_us = 0, h_err = 0, h_norm = 0, c_err = 0, c_norm = 0;
+    for (int step = 0; step < CompareSteps + TimedSteps; ++step) {
+        const auto start = Clock::now();
+        for (int k = 0; k < I; ++k)
+            A[k] = float_to_half(x[k] + float((step + k) % 7 - 3) * 0.03125f);
+
+        const auto begin = Clock::now();
+        if (rk_npu_rk3562_lstm_cell_op_run(reusable, A.data())) return 4;
+        const auto end = Clock::now();
+        if (rk_npu_mem_sync(ctx, &h_out, RK_NPU_SYNC_FROM_DEVICE)) return 4;
+        std::copy_n(ho, H, actual_h.begin());
+        if (step < CompareSteps) {
+            if (rk_npu_mem_sync(ctx, &c_in, RK_NPU_SYNC_FROM_DEVICE)) return 4;
+            std::copy_n(ci, H, actual_c.begin());
+            if (rk_npu_rk3562_lstm_cell_f16_device(dom, plan, 1, A.data(),
+                                                   &c_out, &c_out, &h_out) ||
+                rk_npu_mem_sync(ctx, &c_out, RK_NPU_SYNC_FROM_DEVICE) ||
+                rk_npu_mem_sync(ctx, &h_out, RK_NPU_SYNC_FROM_DEVICE))
+                return 4;
+            if (!std::equal(actual_h.begin(), actual_h.end(), ho) ||
+                !std::equal(actual_c.begin(), actual_c.end(), co)) {
+                std::printf("reusable and one-shot cell diverged at step %d\n", step);
+                return 5;
+            }
+        }
+        std::copy(actual_h.begin(), actual_h.end(), A.begin() + I);
+        const auto finished = Clock::now();
+        if (step < CompareSteps) {
+            for (int j = 0; j < H; ++j) {
+                float g[4];
+                for (int q = 0; q < 4; ++q) {
+                    const int col = q * H + j;
+                    g[q] = bias[col];
+                    for (int k = 0; k < I; ++k)
+                        g[q] += half_to_float(A[k]) * Wf[size_t(k) * 4 * H + col];
+                    for (int k = 0; k < H; ++k)
+                        g[q] += h_ref[k] * Wf[size_t(I + k) * 4 * H + col];
+                }
+                c_ref[j] = sigmoidf(g[2]) * c_ref[j] + sigmoidf(g[0]) * std::tanh(g[3]);
+                next_h[j] = sigmoidf(g[1]) * std::tanh(c_ref[j]);
+                const double dh = half_to_float(actual_h[j]) - next_h[j];
+                const double dc = half_to_float(actual_c[j]) - c_ref[j];
+                h_err += dh * dh;
+                h_norm += double(next_h[j]) * next_h[j];
+                c_err += dc * dc;
+                c_norm += double(c_ref[j]) * c_ref[j];
+            }
+            h_ref.swap(next_h);
+        } else {
+            call_us += std::chrono::duration<double, std::micro>(end - begin).count();
+            sequence_us += std::chrono::duration<double, std::micro>(finished - start).count();
+        }
+    }
+    const double rel_h = std::sqrt(h_err / std::max(h_norm, 1e-30));
+    const double rel_c = std::sqrt(c_err / std::max(c_norm, 1e-30));
+    std::printf("reusable: %d changing steps match one-shot, FP32 c rel=%.3e h rel=%.3e\n",
+                CompareSteps, rel_c, rel_h);
+    std::printf("reusable call %.3f us/step, including host h feedback %.3f us/step\n",
+                call_us / TimedSteps, sequence_us / TimedSteps);
+    rk_npu_rk3562_lstm_cell_op_free(reusable);
+
     for (auto* m : {&c_in, &c_out, &h_out}) rk_npu_mem_free(ctx, m);
     rk_npu_rk3562_gemm_plan_free(plan);
     rk_npu_iommu_domain_free(dom);
     rk_npu_close(ctx);
-    return rc ? 1 : 0;
+    return rc || !(rel_h < 0.01 && rel_c < 0.01) ? 1 : 0;
 }

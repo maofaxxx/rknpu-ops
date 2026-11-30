@@ -9,6 +9,7 @@
 #include <cstring>
 #include <sys/ioctl.h>
 #include <limits>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <vector>
@@ -979,10 +980,39 @@ extern "C" int rk_npu_rk3562_gemm_sigmoid_f16_device(
     return RK_NPU_ERR_NOMEM;
 }
 
-extern "C" int rk_npu_rk3562_lstm_cell_f16_device(
-    rk_npu_iommu_domain* domain, rk_npu_rk3562_gemm_plan* plan, int M,
-    const uint16_t* a, const rk_npu_mem* c_in, const rk_npu_mem* c_out,
-    const rk_npu_mem* h_out) try {
+static constexpr size_t LstmCellGemmWords = 8192;
+
+struct rk_npu_rk3562_lstm_cell_op {
+    rk_npu_iommu_domain* domain;
+    rk_npu_rk3562_gemm_plan* plan;
+    int rows;
+    size_t gemm_words = 0;
+    bool gemm_dirty = false;
+    rk_npu_mem scratch[12]{};
+    SigmoidBodies sigmoid[5]{};
+    rk_npu_mem commands{}, tasks{};
+    rknpu_submit job{};
+    std::vector<uint64_t> gemm_body;
+
+    rk_npu_rk3562_lstm_cell_op(rk_npu_iommu_domain* d, rk_npu_rk3562_gemm_plan* p, int m)
+        : domain(d), plan(p), rows(m) {}
+
+    ~rk_npu_rk3562_lstm_cell_op() {
+        if (!domain) return;
+        for (auto& s : sigmoid) free_sigmoid_bodies(domain, s);
+        for (auto& m : scratch)
+            if (m.handle) rk_npu_mem_free(domain->ctx, &m);
+        for (auto* m : {&tasks, &commands})
+            if (m->handle) rk_npu_mem_free(domain->ctx, m);
+    }
+};
+
+static int prepare_lstm_cell(rk_npu_rk3562_lstm_cell_op& op, const uint16_t* a,
+                             const rk_npu_mem* c_in, const rk_npu_mem* c_out,
+                             const rk_npu_mem* h_out) {
+    auto* domain = op.domain;
+    auto* plan = op.plan;
+    const int M = op.rows;
     if (!domain || !plan || !a || !c_in || !c_out || !h_out || M <= 0)
         return RK_NPU_ERR_PARAM;
     for (auto* m : {c_in, c_out, h_out})
@@ -992,8 +1022,7 @@ extern "C" int rk_npu_rk3562_lstm_cell_f16_device(
     if (!gate || gate->size < 4 * ElementwiseBytes ||
         gate->iommu_domain_id != domain->id)
         return RK_NPU_ERR_PARAM;
-    constexpr size_t MaxBody = 8192;
-    std::vector<uint64_t> gemm_body(MaxBody);
+    std::vector<uint64_t> gemm_body(LstmCellGemmWords);
     size_t gemm_words = 0;
     int rc = rk_npu_rk3562_gemm_plan_capture_body(
         plan, M, a, gemm_body.data(), gemm_body.size(), &gemm_words);
@@ -1004,20 +1033,17 @@ extern "C" int rk_npu_rk3562_lstm_cell_f16_device(
     bodies.push_back(std::move(gemm_body));
     op_idx.push_back(0);
 
-    rk_npu_mem act_i{}, act_o{}, act_f{}, g2{}, gs{}, gt{}, fc{}, ig{}, cnew{};
-    rk_npu_mem tc2{}, tcs{}, tct{}, two{};
-    rk_npu_mem* scratch[] = {&act_i, &act_o, &act_f, &g2, &gs, &gt,
-                             &fc, &ig, &cnew, &tc2, &tcs, &tct, &two};
-    for (auto* m : scratch) {
-        rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, m);
-        if (rc) break;
+    auto& [act_i, act_o, act_f, g2, gs, gt, fc, ig, tc2, tcs, tct, two] = op.scratch;
+    for (auto& m : op.scratch) {
+        rc = rk_npu_mem_alloc(domain, ElementwiseBytes, RK_NPU_MEM_DATA_DEFAULT, &m);
+        if (rc) return rc;
     }
     if (rc == RK_NPU_OK) {
         for (int i = 0; i < int(ElementwiseTile); ++i)
             static_cast<uint16_t*>(two.vaddr)[i] = float_to_half(2.0f);
         rc = rk_npu_mem_sync(domain->ctx, &two, RK_NPU_SYNC_TO_DEVICE);
     }
-    SigmoidBodies sb[5]{};
+    auto& sb = op.sigmoid;
     auto sig_chain = [&](uint64_t in, uint64_t out, int k) {
         if (rc == RK_NPU_OK)
             rc = build_sigmoid_bodies(domain, in, out, sb[k], bodies, op_idx);
@@ -1045,19 +1071,16 @@ extern "C" int rk_npu_rk3562_lstm_cell_f16_device(
     add_ew(true, tcs.dma_addr, two.dma_addr, tct.dma_addr);
     add_ew(false, tct.dma_addr, sb[4].cneg.dma_addr, tc2.dma_addr);
     add_ew(true, act_o.dma_addr, tc2.dma_addr, h_out->dma_addr);
-    if (rc || bodies.size() != op_idx.size()) {
-        for (auto& s : sb) free_sigmoid_bodies(domain, s);
-        for (auto* m : scratch)
-            if (m->handle) rk_npu_mem_free(domain->ctx, m);
-        return rc ? rc : RK_NPU_ERR_PARAM;
-    }
+    if (rc) return rc;
+
     int words = 0;
     std::vector<int> bases;
     for (auto& b : bodies) {
         bases.push_back(words);
         words += int((b.size() + 4 + 1) & ~size_t(1));
     }
-    rk_npu_mem commands{}, tasks{};
+    auto& commands = op.commands;
+    auto& tasks = op.tasks;
     rc = rk_npu_mem_alloc(domain, size_t(words) * sizeof(uint64_t),
                           RK_NPU_MEM_DATA_DEFAULT, &commands);
     if (rc == RK_NPU_OK)
@@ -1078,24 +1101,85 @@ extern "C" int rk_npu_rk3562_lstm_cell_f16_device(
             cmd[bases[i] + bodies[i].size() + 3] =
                 E(T_PC, R_OPERATION_ENABLE, 0x18);
         }
-        rc = rk_npu_mem_sync(domain->ctx, &commands, RK_NPU_SYNC_TO_DEVICE);
-        if (rc == RK_NPU_OK) {
-            rknpu_submit job{};
-            job.flags = RKNPU_JOB_PC;
-            job.timeout = 1000;
-            job.task_number = int(bodies.size());
-            job.task_obj_addr = tasks.obj_addr;
-            job.subcore_task[0] = {0u, uint32_t(bodies.size())};
-            job.fence_fd = -1;
-            if (ioctl(domain->ctx->fd, IOCTL_SUBMIT, &job) < 0) rc = RK_NPU_ERR_SUBMIT;
-        }
     }
-    if (tasks.handle) rk_npu_mem_free(domain->ctx, &tasks);
-    if (commands.handle) rk_npu_mem_free(domain->ctx, &commands);
-    for (auto& s : sb) free_sigmoid_bodies(domain, s);
-    for (auto* m : scratch)
-        if (m->handle) rk_npu_mem_free(domain->ctx, m);
-    return rc;
+    if (rc) return rc;
+    rc = rk_npu_mem_sync(domain->ctx, &commands, RK_NPU_SYNC_TO_DEVICE);
+    if (rc) return rc;
+    op.gemm_words = gemm_words;
+    op.job.flags = RKNPU_JOB_PC;
+    op.job.timeout = 1000;
+    op.job.task_number = uint32_t(bodies.size());
+    op.job.task_obj_addr = tasks.obj_addr;
+    op.job.subcore_task[0] = {0u, op.job.task_number};
+    op.job.fence_fd = -1;
+    return RK_NPU_OK;
+}
+
+static int submit_lstm_cell(rk_npu_rk3562_lstm_cell_op& op) {
+    auto job = op.job;
+    if (ioctl(op.domain->ctx->fd, IOCTL_SUBMIT, &job) < 0)
+        return RK_NPU_ERR_SUBMIT;
+    return RK_NPU_OK;
+}
+
+extern "C" rk_npu_rk3562_lstm_cell_op* rk_npu_rk3562_lstm_cell_op_create(
+    rk_npu_iommu_domain* domain, rk_npu_rk3562_gemm_plan* plan, int M,
+    const rk_npu_mem* c_in, const rk_npu_mem* c_out,
+    const rk_npu_mem* h_out) try {
+    rk_npu_rk3562_gemm_info info{};
+    if (!domain || !c_in || !c_out || !h_out ||
+        rk_npu_rk3562_gemm_plan_info(plan, &info) ||
+        M != 1 || M > info.M || info.K <= 0 || info.N != 4 * int(ElementwiseTile))
+        return nullptr;
+
+    auto op = std::make_unique<rk_npu_rk3562_lstm_cell_op>(domain, plan, M);
+    std::vector<uint16_t> initial(size_t(M) * info.K);
+    if (prepare_lstm_cell(*op, initial.data(), c_in, c_out, h_out))
+        return nullptr;
+    op->gemm_body.resize(op->gemm_words);
+    return op.release();
+} catch (const std::bad_alloc&) {
+    return nullptr;
+}
+
+extern "C" int rk_npu_rk3562_lstm_cell_op_run(
+    rk_npu_rk3562_lstm_cell_op* op, const uint16_t* a) try {
+    if (!op || !a) return RK_NPU_ERR_PARAM;
+    size_t words = 0;
+    int rc = rk_npu_rk3562_gemm_plan_capture_body(
+        op->plan, op->rows, a, op->gemm_body.data(), op->gemm_body.size(), &words);
+    if (rc) return rc;
+    if (words != op->gemm_words) return RK_NPU_ERR_PARAM;
+
+    const size_t bytes = words * sizeof(uint64_t);
+    if (std::memcmp(op->commands.vaddr, op->gemm_body.data(), bytes) != 0) {
+        std::memcpy(op->commands.vaddr, op->gemm_body.data(), bytes);
+        op->gemm_dirty = true;
+    }
+    if (op->gemm_dirty) {
+        rk_npu_mem view{};
+        rc = rk_npu_mem_view(&op->commands, 0, bytes, &view);
+        if (rc) return rc;
+        rc = rk_npu_mem_sync(op->domain->ctx, &view, RK_NPU_SYNC_TO_DEVICE);
+        if (rc) return rc;
+        op->gemm_dirty = false;
+    }
+    return submit_lstm_cell(*op);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+extern "C" void rk_npu_rk3562_lstm_cell_op_free(rk_npu_rk3562_lstm_cell_op* op) {
+    delete op;
+}
+
+extern "C" int rk_npu_rk3562_lstm_cell_f16_device(
+    rk_npu_iommu_domain* domain, rk_npu_rk3562_gemm_plan* plan, int M,
+    const uint16_t* a, const rk_npu_mem* c_in, const rk_npu_mem* c_out,
+    const rk_npu_mem* h_out) try {
+    rk_npu_rk3562_lstm_cell_op op(domain, plan, M);
+    const int rc = prepare_lstm_cell(op, a, c_in, c_out, h_out);
+    return rc ? rc : submit_lstm_cell(op);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
