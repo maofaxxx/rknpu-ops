@@ -242,6 +242,8 @@ target_link_libraries(test_lstm_cell PRIVATE rk_npu_matmul)
 if(RK_NPU_SOC MATCHES "^(rk356x|rk3566|rk3568)$")
   add_executable(test_rk356x_matmul tests/test_rk356x_matmul.cpp)
   target_link_libraries(test_rk356x_matmul PRIVATE rk_npu_matmul)
+  add_executable(test_rk356x_f16out tests/test_rk356x_f16out.cpp)
+  target_link_libraries(test_rk356x_f16out PRIVATE rk_npu_matmul)
 endif()
 
 if(RK_NPU_SOC STREQUAL "rk3562")

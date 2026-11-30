@@ -21,6 +21,7 @@
 #include <vector>
 
 using rknpu2_matmul_open::bits::half_to_float;
+using rknpu2_matmul_open::bits::float_to_half;
 namespace d = rknpu2_matmul_open::detail;
 
 namespace {
@@ -85,6 +86,7 @@ struct rk_npu_rk3562_gemm_plan {
     size_t tile_m = 0, tile_n = 0, tile_k = 0;
     size_t m_tiles = 0, n_tiles = 0, k_tiles = 0;
     int dynamic_b = 0;
+    bool half_output = false;
     size_t b_blocks = 1;
     rk_npu_mem a{}, b{}, c{}, cnorm{}, cmd{}, task{};
     std::vector<uint64_t> base_body;
@@ -93,7 +95,7 @@ struct rk_npu_rk3562_gemm_plan {
 namespace {
 
 void patch_body(std::vector<uint64_t>& body, size_t m, size_t n, size_t k,
-                uint32_t a_dma, uint32_t b_dma, uint32_t c_dma) {
+                uint32_t a_dma, uint32_t b_dma, uint32_t c_dma, bool half = false) {
     body.assign(kBaseBody, kBaseBody + 113);
     set_reg(body, 0x0201, 0x1010, uint32_t(16 * std::min<size_t>(m, 18)));
     set_reg(body, 0x0201, 0x1020, 0x10000u | uint32_t(m));
@@ -115,6 +117,20 @@ void patch_body(std::vector<uint64_t>& body, size_t m, size_t n, size_t k,
     set_reg(body, 0x1001, 0x4034, uint32_t(m - 1));
     set_reg(body, 0x1001, 0x4038, (uint32_t(n / 2 - 1) << 16) | uint32_t(n / 2 - 1));
     set_reg(body, 0x1001, 0x403c, (uint32_t(n - 1) << 16) | uint32_t(n - 1));
+    if (half) {
+        const uint32_t groups = uint32_t((m + 3) / 4);
+        set_reg(body, 0x0801, 0x3010, uint32_t(m - 1));
+        set_reg(body, 0x0801, 0x3014, uint32_t(n - 1));
+        set_reg(body, 0x1001, 0x400c, 0x108u);
+        set_reg(body, 0x1001, 0x4010, 0x48000002u);
+        set_reg(body, 0x1001, 0x4024, 32u * groups);
+        set_reg(body, 0x1001, 0x4030, uint32_t(m - 1));
+        set_reg(body, 0x1001, 0x4034, 0u);
+        set_reg(body, 0x1001, 0x4038, 0u);
+        set_reg(body, 0x1001, 0x403c, (uint32_t(n - 1) << 16) | uint32_t(n - 1));
+        set_reg(body, 0x1001, 0x4050, 0x126u);
+        set_reg(body, 0x1001, 0x40c0, 64u * groups);
+    }
 }
 
 int submit_body(rk_npu_rk3562_gemm_plan* p, std::vector<uint64_t>& body) {
@@ -318,6 +334,47 @@ extern "C" int rk_npu_rk3562_gemm_plan_run_device(rk_npu_rk3562_gemm_plan* p, in
                                                    const uint16_t* a) {
     if (!p || !a || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
     return run_plan_tiles(p, M, a, p->K, nullptr, 0, 0, true);
+}
+
+extern "C" int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* p, int M,
+                                                const uint16_t* a, uint16_t* c) {
+    if (!p || !a || !c || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
+    const size_t m = p->tile_m, n = p->tile_n, k = p->tile_k;
+    std::vector<float> accum(size_t(M) * n);
+    std::vector<uint64_t> body;
+    for (size_t m0 = 0; m0 < size_t(M); m0 += m) {
+        const size_t rows = std::min(m, size_t(M) - m0);
+        std::fill(accum.begin(), accum.end(), 0.0f);
+        for (size_t kt = 0; kt < p->k_tiles; ++kt) {
+            auto* dst = static_cast<uint16_t*>(p->a.vaddr);
+            std::memset(dst, 0, p->a.size);
+            for (size_t r = 0; r < rows; ++r)
+                for (size_t col = 0; col < k; ++col) {
+                    const size_t src = kt * k + col;
+                    dst[r * k + col] = src < size_t(p->K)
+                        ? a[(m0 + r) * p->K + src] : uint16_t(0);
+                }
+            int rc = rk_npu_mem_sync(p->ctx, &p->a, RK_NPU_SYNC_TO_DEVICE);
+            if (rc) return rc;
+            const uint64_t b_dma = p->b.dma_addr + kt * b_block_bytes(n, k);
+            patch_body(body, m, n, k, uint32_t(p->a.dma_addr),
+                       uint32_t(b_dma), uint32_t(p->c.dma_addr), true);
+            rc = submit_body(p, body);
+            if (rc) return rc;
+            rc = rk_npu_mem_sync(p->ctx, &p->c, RK_NPU_SYNC_FROM_DEVICE);
+            if (rc) return rc;
+            const auto* ch = static_cast<const uint16_t*>(p->c.vaddr);
+            for (size_t r = 0; r < rows; ++r)
+                for (size_t col = 0; col < n; ++col)
+                    accum[r * n + col] += half_to_float(
+                        ch[(col / 4) * m * 4 + r * 4 + col % 4]);
+        }
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t col = 0; col < n; ++col)
+                c[(m0 + r) * p->N + col] =
+                    rknpu2_matmul_open::bits::float_to_half(accum[r * n + col]);
+    }
+    return RK_NPU_OK;
 }
 
 extern "C" const rk_npu_mem* rk_npu_rk3562_gemm_plan_output_mem(
