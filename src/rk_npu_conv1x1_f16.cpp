@@ -1,6 +1,7 @@
 #include "rk_npu_conv1x1_f16.h"
 #include "rk_npu_fast_math.h"
 #include "rk_npu_half_bits.h"
+#include "rk_npu_internal.h"
 
 #ifdef RK_NPU_SOC_RK3562
 #include "rk_npu_rk3562.h"
@@ -70,6 +71,7 @@ struct rk_npu_conv1x1_f16 {
     std::vector<float> bias;  /* [Cout] */
     std::vector<float> slope; /* [Cout] */
 #ifdef RK_NPU_SOC_RK3562
+    rk_npu_ctx* ctx = nullptr;
     rk_npu_rk3562_gemm_plan* plan = nullptr;
     std::vector<uint16_t> a16;
 #else
@@ -99,6 +101,9 @@ extern "C" rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
     auto* op = new (std::nothrow) rk_npu_conv1x1_f16();
     if (!op) return nullptr;
     op->cfg = *config;
+#ifdef RK_NPU_SOC_RK3562
+    op->ctx = domain->ctx;
+#endif
 
     try {
         op->b.resize(size_t(C) * M);
@@ -152,7 +157,31 @@ extern "C" int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
             for (int c = 0; c < C; ++c)
                 op->a16[(size_t(n) * hw + i) * C + c] =
                     input[(size_t(n) * C + c) * hw + i];
-    int rc = rk_npu_rk3562_gemm_plan_run(op->plan, int(rows), op->a16.data(), op->c.data());
+    rk_npu_rk3562_gemm_info info{};
+    rk_npu_rk3562_gemm_plan_info(op->plan, &info);
+    const bool tiled = info.n_tiles == 1 && info.k_tiles == 1;
+    const bool simple = tiled && info.m_tiles == 1 && info.n_tiles == 1;
+    const float* cdata = nullptr;
+    size_t tm = 0, tn = 0, nt = 1;
+    int rc;
+    if (tiled) {
+        rc = rk_npu_rk3562_gemm_plan_run_device(op->plan, int(rows), op->a16.data());
+        if (rc) return rc;
+        const rk_npu_mem* cm = rk_npu_rk3562_gemm_plan_output_mem(op->plan);
+        if (!cm || info.tile_m == 0 || info.tile_n == 0) return RK_NPU_ERR_PARAM;
+        rc = rk_npu_mem_sync(op->ctx, cm, RK_NPU_SYNC_FROM_DEVICE);
+        if (rc) return rc;
+        cdata = static_cast<const float*>(cm->vaddr);
+        tm = info.tile_m;
+        tn = info.tile_n;
+        nt = info.n_tiles;
+    } else {
+        rc = rk_npu_rk3562_gemm_plan_run(op->plan, int(rows), op->a16.data(), op->c.data());
+        if (rc) return rc;
+        cdata = op->c.data();
+        tm = rows;
+        tn = M;
+    }
 #else
     for (int n = 0; n < N; ++n)
         for (size_t i = 0; i < hw; ++i)
@@ -170,8 +199,25 @@ extern "C" int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
             float* dst = output + (size_t(n) * M + m) * hw;
             const float b = op->bias[size_t(m)];
             const float s = op->slope.empty() ? 0.0f : op->slope[size_t(m)];
+#ifdef RK_NPU_SOC_RK3562
+            const float* src = simple ? cdata + size_t(n) * hw * tn + m : nullptr;
+#endif
             for (size_t i = 0; i < hw; ++i) {
+#ifdef RK_NPU_SOC_RK3562
+                float v;
+                if (simple) {
+                    v = src[i * tn] + b;
+                } else if (tiled) {
+                    const size_t row = size_t(n) * hw + i;
+                    const size_t mt = row / tm, ri = row % tm;
+                    const size_t ntile = size_t(m) / tn, ci = size_t(m) % tn;
+                    v = cdata[((mt * nt + ntile) * tm + ri) * tn + ci] + b;
+                } else {
+                    v = cdata[(size_t(n) * hw + i) * M + size_t(m)] + b;
+                }
+#else
                 float v = op->c[(size_t(n) * hw + i) * M + m] + b;
+#endif
                 switch (op->cfg.act) {
                 case RK_NPU_CONV1X1_ACT_RELU: v = v > 0.0f ? v : 0.0f; break;
                 case RK_NPU_CONV1X1_ACT_SIGMOID:

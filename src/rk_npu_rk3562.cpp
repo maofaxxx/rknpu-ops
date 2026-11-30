@@ -2011,7 +2011,7 @@ extern "C" int rk_npu_rk3562_gemm_run_packed_device(
         pb->tile_n != p->tile_n || pb->segments.empty() ||
         pb->tiles_per_segment == 0 || pb->tile_bytes == 0)
         return RK_NPU_ERR_PARAM;
-    if (!p->buffers.wide || p->n_tiles != 1 || p->k_tiles != 1)
+    if (p->n_tiles != 1 || p->k_tiles != 1)
         return RK_NPU_ERR_PARAM;
     if (M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
     BSource src{pb->segments.data(), pb->segments.size(), pb->tiles_per_segment,
@@ -2027,7 +2027,7 @@ extern "C" const rk_npu_mem* rk_npu_rk3562_gemm_plan_output_mem(
     const rk_npu_rk3562_gemm_plan* plan) {
     if (!plan || !plan->impl) return nullptr;
     const auto* p = static_cast<const PlanImpl*>(plan->impl);
-    return (p->buffers.wide || p->half_output) ? &p->buffers.c : nullptr;
+    return p->buffers.c.handle ? &p->buffers.c : nullptr;
 }
 
 extern "C" const rk_npu_mem* rk_npu_rk3562_gemm_plan_b_mem(
