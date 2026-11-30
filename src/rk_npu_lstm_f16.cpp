@@ -185,7 +185,13 @@ extern "C" rk_npu_lstm_f16* rk_npu_lstm_f16_create(
         /* Opt-in experiment: keep the input projection on the NPU but run the
          * tiny per-step recurrent projection on the CPU.  The NPU submit
          * floor (~30-50 us) dominates a B x 4H x H GEMM at these sizes. */
+#ifdef RK_NPU_SOC_RK356X
+        /* RK356x charges a full submit per recurrent step at these tiny
+         * shapes; the FP32 CPU GEMV is faster unless explicitly disabled. */
+        l->cpu_rec = std::getenv("RK_NPU_LSTM_ALL_NPU") == nullptr;
+#else
         l->cpu_rec = std::getenv("RK_NPU_LSTM_CPU_REC") != nullptr;
+#endif
         if (l->cpu_rec) {
             l->w_rec_t.resize(D * H4 * H);
             for (size_t k = 0; k < l->w_rec_t.size(); ++k)
