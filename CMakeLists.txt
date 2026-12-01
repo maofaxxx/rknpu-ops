@@ -138,9 +138,10 @@ if(RK_NPU_SOC MATCHES "^(rk356x|rk3566|rk3568)$")
     src/rk_npu_conv1x1_f16.cpp
     src/rk_npu_gemm_epilogue_f16.cpp
     src/rk_npu_rk356x.cpp
+    src/rk_npu_rk356x_lut.cpp
     src/rk_npu_dw_sep_f16_stub.cpp)
   list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h
-       include/rk_npu_dw_sep_f16.h)
+       include/rk_npu_dw_sep_f16.h include/rk_npu_rk356x_lut.h)
   if(NOT RK_NPU_ENABLE_TRACE)
     list(APPEND RK_NPU_SRCS src/rk_npu_trace.cpp)
   endif()
@@ -249,6 +250,12 @@ if(RK_NPU_SOC MATCHES "^(rk356x|rk3566|rk3568)$")
   add_executable(test_rk356x_lut_exp tests/test_rk356x_lut_exp.cpp)
   target_include_directories(test_rk356x_lut_exp PRIVATE tests src)
   target_link_libraries(test_rk356x_lut_exp PRIVATE rk_npu_matmul)
+  add_executable(test_rk356x_lut_api tests/test_rk356x_lut_api.cpp)
+  target_include_directories(test_rk356x_lut_api PRIVATE src)
+  target_link_libraries(test_rk356x_lut_api PRIVATE rk_npu_matmul)
+  add_executable(test_rk356x_fattn tests/test_rk356x_fattn.cpp)
+  target_include_directories(test_rk356x_fattn PRIVATE src)
+  target_link_libraries(test_rk356x_fattn PRIVATE rk_npu_matmul)
 endif()
 
 if(RK_NPU_SOC STREQUAL "rk3562")
