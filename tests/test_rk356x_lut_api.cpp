@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
     auto* ip = static_cast<uint16_t*>(in.vaddr);
     std::vector<float> x(n);
     for (int i = 0; i < n; ++i) {
-        x[size_t(i)] = -8.0f + 8.0f * float(i) / float(n - 1);
+        x[size_t(i)] = -16.0f + 16.0f * float(i) / float(n - 1);
         ip[i] = float_to_half(x[size_t(i)]);
     }
     if (rk_npu_mem_sync(ctx, &in, RK_NPU_SYNC_TO_DEVICE)) return 4;
@@ -46,11 +46,12 @@ int main(int argc, char** argv) {
         r2 += double(ref) * ref;
         if (std::fabs(d) > mx) mx = std::fabs(d);
     }
-    std::printf("rel_rms=%.6g max_abs=%.6g %s\n", std::sqrt(e2 / r2), mx,
-                std::sqrt(e2 / r2) < 0.02 ? "PASS" : "FAIL");
+    const double rel = std::sqrt(e2 / r2);
+    std::printf("rel_rms=%.6g max_abs=%.6g %s\n", rel, mx,
+                rel < 0.002 ? "PASS" : "FAIL");
     rk_npu_mem_free(ctx, &in);
     rk_npu_mem_free(ctx, &out);
     rk_npu_iommu_domain_free(dom);
     rk_npu_close(ctx);
-    return 0;
+    return rel < 0.002 ? 0 : 7;
 }

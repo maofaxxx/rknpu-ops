@@ -139,6 +139,8 @@ if(RK_NPU_SOC MATCHES "^(rk356x|rk3566|rk3568)$")
     src/rk_npu_gemm_epilogue_f16.cpp
     src/rk_npu_rk356x.cpp
     src/rk_npu_rk356x_lut.cpp
+    src/rk_npu_rk356x_device_plan.cpp
+    src/rk_npu_rk356x_tsa.cpp
     src/rk_npu_dw_sep_f16_stub.cpp)
   list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h
        include/rk_npu_dw_sep_f16.h include/rk_npu_rk356x_lut.h)

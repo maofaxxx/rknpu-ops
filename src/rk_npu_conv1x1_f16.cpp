@@ -139,6 +139,7 @@ extern "C" rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
         op->a32.resize(size_t(rows) * C);
 #endif
         op->c.resize(size_t(rows) * M);
+#if defined(RK_NPU_SOC_RK356X)
         /* FP16 path: fold bias into an extra K row and let the DPU write
          * FP16 C.  ReLU stays in the DPU; the other activations run on CPU
          * from the FP16 tile (still no FP32 C round-trip). */
@@ -155,6 +156,7 @@ extern "C" rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
             rk_npu_rk3562_gemm_plan_set_relu(op->plan_h, 1);
         op->a16_h.resize(size_t(rows) * (C + 1));
         op->c16.resize(size_t(rows) * M);
+#endif
     } catch (...) {
         rk_npu_conv1x1_free(op);
         return nullptr;
@@ -255,7 +257,7 @@ extern "C" int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
 
 extern "C" int rk_npu_conv1x1_run_h(rk_npu_conv1x1_f16* op, const uint16_t* input,
                                     uint16_t* output) {
-#if !defined(RK_NPU_SOC_RK3562) && !defined(RK_NPU_SOC_RK356X)
+#if !defined(RK_NPU_SOC_RK356X)
     (void)op; (void)input; (void)output;
     return RK_NPU_ERR_PARAM;
 #else
