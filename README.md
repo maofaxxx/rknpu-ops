@@ -1,27 +1,31 @@
 # rknpu-ops
 
-A C/C++ operator library for Rockchip RK3562 and RK3588 NPUs. It submits
+A C/C++ operator library for Rockchip RK3562, RK3566, RK3568 and RK3588 NPUs. It submits
 operator work directly through the Rockchip `rknpu` DRM driver. Applications
 provide weights, tensor buffers and operator parameters. The regular operator
 build does not require the RKNN compiler, an RKNN model or `librknnrt.so`.
 
 This project is an independent continuation of
 [happyme531/rknpu2_matmul_open](https://github.com/happyme531/rknpu2_matmul_open).
-It retains the upstream commit history and adds RK3562 device-buffer paths and
+It retains the upstream commit history and adds RK3562 and RK356x device-buffer paths and
 operator work for speech and sequence inference. The C ABI, CMake targets and
 library filenames retain the `rk_npu_matmul` name.
 
 ## Operators by chip
 
-| Operator family | RK3562 | RK3588 |
-| --- | --- | --- |
-| GEMM and batched GEMM | INT8, FP16, BF16 and TF32, with resident-weight plans and device I/O for supported FP16 layouts | INT8, FP16, BF16 and TF32, with packed weights and tuning for supported paths |
-| Quantized linear and MoE | W8A8, W4A8, W4A4 and MoE through the RK3562 backend, with shape-dependent CPU stages | W8A8, W4A8, W4A4 and MoE, with packed-weight and tuning APIs for supported paths |
-| FP16 1×1 convolution | GEMM-backed, with optional folded BatchNorm and activation | GEMM-backed, with optional folded BatchNorm and activation |
-| FP16 depthwise + pointwise convolution | Single-submit width-wise kernel-3 + 1×1 fusion for fixed shapes, with an NPU-resident intermediate | RK3562-specific API |
-| LSTM | ONNX-style sequence operator with NPU projections and FP32 CPU gates, plus an experimental device-side cell with reusable command chains | ONNX-style sequence operator with NPU projections and FP32 CPU gates |
-| Attention, MLA and KV cache | RK3562-specific GEMM paths and FP16 KV cache. The RK3588 native attention plan is unavailable on RK3562 | FP16 attention and MLA, packed KV cache and native attention plans |
-| Gated DeltaNet | TF32-based NPU products with FP32 state and optional CPU preprocessing | TF32-based NPU products with FP32 state and optional CPU preprocessing |
+| Operator family | RK3562 | RK3566 / RK3568 backend | RK3588 |
+| --- | --- | --- | --- |
+| GEMM and batched GEMM | INT8, FP16, BF16 and TF32, with resident-weight plans and device I/O for supported FP16 layouts | FP16 GEMM/BMM, native FP16 output for supported tiles, direct device A for aligned shapes. The common device plan stages some outputs on the CPU | INT8, FP16, BF16 and TF32, with packed weights and tuning for supported paths |
+| Quantized linear and MoE | W8A8, W4A8, W4A4 and MoE, with shape-dependent CPU stages | — | W8A8, W4A8, W4A4 and MoE, with packed-weight and tuning APIs for supported paths |
+| FP16 1×1 convolution | GEMM-backed, with optional folded BatchNorm and activation | GEMM-backed, with an FP16 output path and DPU ReLU for supported shapes | GEMM-backed, with optional folded BatchNorm and activation |
+| FP16 depthwise + pointwise convolution | Single-submit width-wise kernel-3 + 1×1 fusion for fixed shapes | Compatibility API reports unsupported. Applications use their fallback | — |
+| LSTM | ONNX-style sequence operator and an experimental device-side cell with reusable command chains | ONNX-style sequence operator. CPU recurrent projection is the default, and the reusable DPU cell is pending | ONNX-style sequence operator with NPU projections and FP32 CPU gates |
+| Attention and stateful operators | Attention, MLA, FP16 KV cache and Gated DeltaNet | Experimental RK3566 exp LUT, FP16 TSA with NPU QK/PV and CPU softmax, and primitives for a device-side LUT → PV handoff | FP16 attention and MLA, packed KV cache, native attention plans and Gated DeltaNet |
+
+RK3566 has board validation for the FP16 backend, SCNet and TSE. RK3568
+selects the same RK356x source set. Its build is verified, with hardware
+validation pending. The [RK356x LUT header](include/rk_npu_rk356x_lut.h)
+describes the experimental RK3566 entry points.
 
 RK3562 also exposes standalone FP16 ADD, MUL and scale, plus experimental DPU
 LUT, sigmoid and GEMM-to-sigmoid paths. See the
@@ -38,8 +42,7 @@ Use an AArch64 board with a compatible Rockchip `rknpu` DRM driver, CMake
 driver's DRM device. `rk_npu_open(NULL)` discovers a render node by its driver
 name. Pass a device path explicitly if the board has multiple nodes.
 
-Choose the target when configuring. Use separate build directories for the
-two chips.
+Choose the target when configuring. Use a separate build directory for each target.
 
 ```bash
 # RK3562
@@ -47,6 +50,17 @@ cmake -S . -B build-rk3562 -DCMAKE_BUILD_TYPE=Release -DRK_NPU_SOC=rk3562
 cmake --build build-rk3562 -j4 --target rk_npu_matmul test_rk3562_matmul test_dw_sep_f16 test_lstm_cell
 ./build-rk3562/test_rk3562_matmul
 ./build-rk3562/test_lstm_cell
+
+# RK3566
+cmake -S . -B build-rk3566 -DCMAKE_BUILD_TYPE=Release -DRK_NPU_SOC=rk3566
+cmake --build build-rk3566 -j4 --target rk_npu_matmul test_rk356x_matmul test_rk356x_f16out test_rk356x_lut_api
+./build-rk3566/test_rk356x_matmul
+./build-rk3566/test_rk356x_f16out
+./build-rk3566/test_rk356x_lut_api /dev/dri/renderD129
+
+# RK3568
+cmake -S . -B build-rk3568 -DCMAKE_BUILD_TYPE=Release -DRK_NPU_SOC=rk3568
+cmake --build build-rk3568 -j4 --target rk_npu_matmul
 
 # RK3588
 cmake -S . -B build-rk3588 -DCMAKE_BUILD_TYPE=Release -DRK_NPU_SOC=rk3588
@@ -65,6 +79,9 @@ runtime compatible with the target device. Run hardware tests on the board.
 The [test guide](tests/README.md) also covers CPU-only tests on a Linux host.
 
 ## Integrate
+
+CMake selects the SoC backend at build time. Shared operator APIs retain the
+same layout and buffer contracts, with feature coverage listed above.
 
 ```cmake
 set(RK_NPU_SOC rk3562 CACHE STRING "Rockchip NPU target")
