@@ -15,8 +15,12 @@
 #include "rk_npu_half_bits.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <sys/ioctl.h>
 #include <new>
 #include <vector>
 
@@ -344,9 +348,120 @@ extern "C" void rk_npu_rk3562_gemm_plan_set_relu(rk_npu_rk3562_gemm_plan* p, int
     if (p) p->dpu_relu = on != 0;
 }
 
-extern "C" int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* p, int M,
-                                                const uint16_t* a, uint16_t* c) {
+/* 3566 DPU LUT exp: 515-reg table task first, then the 113-reg GEMM body
+ * with the LUT config but no table (the 3566 task limit is 584 regs). */
+/* 69-reg DPU table-load body from the 3566 vendor capture (op=30).  The
+ * table rides in the same task; the LUT itself stays bypassed (0x4108=0). */
+static std::vector<uint64_t> make_lut_exp_table(uint32_t in_dma, uint32_t out_dma) {
+    static const uint32_t cfg[69][3] = {
+        {0x1001,0x4004,0xe}, {0x2001,0x5004,0xe},
+        {0x1001,0x400c,0x109}, {0x1001,0x4010,0}, {0x1001,0x4014,0},
+        {0x1001,0x4020,0}, {0x1001,0x4024,8}, {0x1001,0x4030,0},
+        {0x1001,0x4034,0}, {0x1001,0x4038,0}, {0x1001,0x403c,0x70007},
+        {0x1001,0x4040,0x53}, {0x1001,0x4044,0}, {0x1001,0x4048,0},
+        {0x1001,0x404c,0}, {0x1001,0x4050,2}, {0x1001,0x4054,0},
+        {0x1001,0x4060,0x53}, {0x1001,0x4064,0}, {0x1001,0x4068,0},
+        {0x1001,0x406c,0}, {0x1001,0x4070,0x383}, {0x1001,0x4074,0},
+        {0x1001,0x4078,1}, {0x1001,0x407c,0}, {0x1001,0x4080,0},
+        {0x1001,0x4084,1}, {0x1001,0x4088,0}, {0x1001,0x4090,0},
+        {0x1001,0x4094,0}, {0x1001,0x4098,0}, {0x1001,0x409c,0},
+        {0x1001,0x40a0,0}, {0x1001,0x40a4,0}, {0x1001,0x40a8,0},
+        {0x1001,0x40ac,0}, {0x1001,0x40c0,8}, {0x1001,0x40c4,0},
+        {0x1001,0x4100,0}, {0x1001,0x4104,0}, {0x1001,0x4108,0},
+        {0x1001,0x410c,0}, {0x1001,0x4110,0}, {0x1001,0x4114,0},
+        {0x1001,0x4118,0}, {0x1001,0x411c,0}, {0x1001,0x4120,0},
+        {0x1001,0x4124,0}, {0x1001,0x4128,0}, {0x1001,0x412c,0},
+        {0x2001,0x500c,0}, {0x2001,0x5010,0}, {0x2001,0x5014,7},
+        {0x2001,0x5018,0}, {0x2001,0x501c,1}, {0x2001,0x5020,0},
+        {0x2001,0x5024,0}, {0x2001,0x5028,1}, {0x2001,0x502c,0},
+        {0x2001,0x5030,0}, {0x2001,0x5034,1}, {0x2001,0x5038,0},
+        {0x2001,0x503c,0}, {0x2001,0x5040,0}, {0x2001,0x5044,0x4001},
+        {0x2001,0x5048,0}, {0x2001,0x504c,0}, {0x2001,0x5064,0},
+        {0x2001,0x5068,0x01010101},
+    };
+    std::vector<uint64_t> body;
+    body.reserve(69 + 514);
+    for (const auto& c : cfg) {
+        uint32_t val = c[2];
+        if (c[1] == 0x4020) val = out_dma;
+        if (c[1] == 0x5018) val = in_dma;
+        body.push_back(E(c[0], c[1], val));
+    }
+    body.push_back(E(0x1001, 0x4100, 0x00020000u));
+    for (int i = 0; i <= 512; ++i) {
+        const double x = -16.0 + double(i) * (16.0 / 512.0);
+        int code = int(std::nearbyint(std::exp(x) * 32768.0));
+        if (code < 1) code = 1;
+        if (code > 32767) code = 32767;
+        body.push_back(E(0x1001, 0x4104, uint32_t(code)));
+    }
+    return body;
+}
+
+static void set_lut_exp_config(std::vector<uint64_t>& body) {
+    set_reg(body, 0x1001, 0x400c, 0x108u);
+    set_reg(body, 0x1001, 0x4010, 0xa8000002u);
+    set_reg(body, 0x1001, 0x4040, 0x158u);
+    set_reg(body, 0x1001, 0x4050, 0x126u);
+    set_reg(body, 0x1001, 0x4060, 0x48u);
+    set_reg(body, 0x1001, 0x4064, 0x80000000u);
+    set_reg(body, 0x1001, 0x4068,
+            uint32_t(rknpu2_matmul_open::bits::float_to_half(2040.0f)) << 16);
+    set_reg(body, 0x1001, 0x4080, 0u);
+    set_reg(body, 0x1001, 0x4084, 1u);
+    set_reg(body, 0x1001, 0x4088, 0u);
+    set_reg(body, 0x1001, 0x4108, 0x68u);
+    set_reg(body, 0x1001, 0x410c, 0x50500u);
+    set_reg(body, 0x1001, 0x4110, 0xffffc000u);
+    set_reg(body, 0x1001, 0x4114, 0u);
+    set_reg(body, 0x1001, 0x4118, 0u);
+    set_reg(body, 0x1001, 0x411c, 0x4000u);
+}
+
+static int submit_one_body(rk_npu_rk3562_gemm_plan* p,
+                           const std::vector<uint64_t>& body, uint32_t op_enable,
+                           uint32_t op_idx) {
+    rk_npu_mem cmd{}, task{};
+    int rc = rk_npu_mem_alloc(p->domain, (body.size() + 8) * sizeof(uint64_t),
+                              RK_NPU_MEM_DATA_DEFAULT, &cmd);
+    if (!rc) rc = rk_npu_mem_alloc(p->domain, sizeof(rknpu_task),
+                                   RK_NPU_MEM_TASK_PAGED, &task);
+    if (!rc) {
+        std::vector<std::vector<uint64_t>> bodies{body};
+        const std::vector<int> base{0};
+        d::ChainCfg cfg{op_enable, op_idx, op_enable};
+        d::write_chain(static_cast<uint64_t*>(cmd.vaddr),
+                       static_cast<rknpu_task*>(task.vaddr), cmd.dma_addr,
+                       bodies, base, cfg);
+        rc = rk_npu_mem_sync(p->ctx, &cmd, RK_NPU_SYNC_TO_DEVICE);
+        if (!rc) rc = rk_npu_mem_sync(p->ctx, &task, RK_NPU_SYNC_TO_DEVICE);
+        if (!rc) rc = d::do_submit(p->ctx->fd, task.obj_addr, 1,
+                                   p->domain->id, 500, true);
+    }
+    if (cmd.handle) rk_npu_mem_free(p->ctx, &cmd);
+    if (task.handle) rk_npu_mem_free(p->ctx, &task);
+    return rc;
+}
+
+static int run_f16_impl(rk_npu_rk3562_gemm_plan* p, int M, const uint16_t* a,
+                        uint16_t* c, bool lut_exp) {
     if (!p || !a || !c || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
+    if (lut_exp) {
+        rk_npu_mem tin{}, tout{};
+        int trc = rk_npu_mem_alloc(p->domain, 64, RK_NPU_MEM_DATA_DEFAULT, &tin);
+        if (!trc) trc = rk_npu_mem_alloc(p->domain, 64, RK_NPU_MEM_DATA_DEFAULT, &tout);
+        if (!trc) {
+            std::memset(tin.vaddr, 0, 64);
+            trc = rk_npu_mem_sync(p->ctx, &tin, RK_NPU_SYNC_TO_DEVICE);
+        }
+        if (!trc)
+            trc = submit_one_body(p, make_lut_exp_table(tin.dma_addr, tout.dma_addr),
+                                  0x18u, 30u);
+        std::fprintf(stderr, "lut table rc=%d\n", trc);
+        if (tin.handle) rk_npu_mem_free(p->ctx, &tin);
+        if (tout.handle) rk_npu_mem_free(p->ctx, &tout);
+        if (trc) return trc;
+    }
     const size_t m = p->tile_m, n = p->tile_n, k = p->tile_k;
     std::vector<float> accum(size_t(M) * n);
     std::vector<uint64_t> body;
@@ -367,7 +482,9 @@ extern "C" int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* p, int M
             const uint64_t b_dma = p->b.dma_addr + kt * b_block_bytes(n, k);
             patch_body(body, m, n, k, uint32_t(p->a.dma_addr),
                        uint32_t(b_dma), uint32_t(p->c.dma_addr), true, p->dpu_relu);
+            if (lut_exp) set_lut_exp_config(body);
             rc = submit_body(p, body);
+            if (lut_exp) std::fprintf(stderr, "lut gemm rc=%d\n", rc);
             if (rc) return rc;
             rc = rk_npu_mem_sync(p->ctx, &p->c, RK_NPU_SYNC_FROM_DEVICE);
             if (rc) return rc;
@@ -383,6 +500,216 @@ extern "C" int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* p, int M
                 c[(m0 + r) * p->N + col] =
                     rknpu2_matmul_open::bits::float_to_half(accum[r * n + col]);
     }
+    return RK_NPU_OK;
+}
+
+extern "C" int rk_npu_rk3562_gemm_plan_run_f16(rk_npu_rk3562_gemm_plan* p, int M,
+                                                const uint16_t* a, uint16_t* c) {
+    return run_f16_impl(p, M, a, c, false);
+}
+
+extern "C" int rk_npu_rk3562_gemm_plan_run_f16_lut_exp(
+    rk_npu_rk3562_gemm_plan* p, int M, const uint16_t* a, uint16_t* c) {
+    return run_f16_impl(p, M, a, c, true);
+}
+
+/* Run a captured 3566 conv+LUT body with this plan's A/B/C buffers.  The
+ * body must already have the target M/N/K geometry; only the DMA pointers and
+ * the exp LUT constants are patched. */
+extern "C" int rk_npu_rk3562_submit_raw(
+    rk_npu_iommu_domain* domain, const uint64_t* words, int len,
+    uint32_t op_enable, uint32_t op_idx, uint32_t int_mask) {
+    if (!domain || !domain->ctx || !words || len <= 4) return RK_NPU_ERR_PARAM;
+    rk_npu_mem cmd{}, task{};
+    int rc = rk_npu_mem_alloc(domain, size_t(len) * sizeof(uint64_t),
+                              RK_NPU_MEM_DATA_DEFAULT, &cmd);
+    if (!rc) rc = rk_npu_mem_alloc(domain, sizeof(rknpu_task),
+                                   RK_NPU_MEM_KERNEL_MAPPING, &task);
+    if (!rc) {
+        auto* w = static_cast<uint64_t*>(cmd.vaddr);
+        std::memcpy(w, words, size_t(len) * sizeof(uint64_t));
+        for (int i = 0; i < len; ++i)
+            if ((w[i] & 0xffff) == 0x0010 && ((w[i] >> 48) & 0xffff) == 0x0101)
+                w[i] = E(0x0101, 0x0010, uint32_t(cmd.dma_addr));
+        rc = rk_npu_mem_sync(domain->ctx, &cmd, RK_NPU_SYNC_TO_DEVICE);
+        if (!rc) {
+            auto* t = static_cast<rknpu_task*>(task.vaddr);
+            std::memset(t, 0, sizeof(*t));
+            const char* rs = std::getenv("RAW_REGS");
+            const int sub = rs ? std::atoi(rs) : 4;
+            t->regcmd_addr = cmd.dma_addr;
+            t->regcfg_amount = uint32_t(len - sub);
+            t->op_idx = op_idx;
+            t->enable_mask = op_enable;
+            t->int_mask = int_mask;
+            t->int_clear = 0x1ffff;
+        }
+        if (!rc) {
+            rknpu_submit job{};
+            const char* fl = std::getenv("RAW_FLAGS");
+            job.flags = fl ? uint32_t(std::strtoul(fl, nullptr, 0))
+                           : uint32_t(RKNPU_JOB_PC | RKNPU_JOB_PINGPONG);
+            const char* cm = std::getenv("RAW_CORE");
+            job.core_mask = cm ? uint32_t(std::strtoul(cm, nullptr, 0)) : 0u;
+            job.timeout = 500;
+            job.task_number = 1;
+            job.task_obj_addr = task.obj_addr;
+            job.subcore_task[0] = {0, 1};
+            job.fence_fd = -1;
+            if (ioctl(domain->ctx->fd, IOCTL_SUBMIT, &job) < 0) rc = RK_NPU_ERR_SUBMIT;
+        }
+    }
+    if (cmd.handle) rk_npu_mem_free(domain->ctx, &cmd);
+    if (task.handle) rk_npu_mem_free(domain->ctx, &task);
+    return rc;
+}
+
+extern "C" int rk_npu_rk3562_submit_lut3(
+    rk_npu_iommu_domain* domain,
+    const uint64_t* p0, int n0, const uint64_t* p1, int n1,
+    const uint64_t* p2, int n2) {
+    if (!domain || !domain->ctx || !p0 || !p1 || !p2) return RK_NPU_ERR_PARAM;
+    rk_npu_mem cmd{}, task{};
+    const size_t cmd_bytes = 0x6000;
+    int rc = rk_npu_mem_alloc(domain, cmd_bytes, RK_NPU_MEM_DATA_DEFAULT, &cmd);
+    if (!rc) rc = rk_npu_mem_alloc(domain, 8192,
+                                   RK_NPU_MEM_TASK_PAGED, &task);
+    if (rc) {
+        if (cmd.handle) rk_npu_mem_free(domain->ctx, &cmd);
+        if (task.handle) rk_npu_mem_free(domain->ctx, &task);
+        return rc;
+    }
+    const uint32_t off[3] = {0x2480, 0x3700, 0x4980};
+    const uint64_t* src[3] = {p0, p1, p2};
+    const int len[3] = {n0, n1, n2};
+    auto* w = static_cast<uint64_t*>(cmd.vaddr);
+    std::memset(w, 0, cmd_bytes);
+    for (int i = 0; i < 3; ++i) {
+        std::memcpy(reinterpret_cast<uint8_t*>(w) + off[i], src[i],
+                    size_t(len[i]) * sizeof(uint64_t));
+        auto* prog = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(w) + off[i]);
+        for (int j = 0; j < len[i]; ++j)
+            if ((prog[j] & 0xffff) == 0x0010 && ((prog[j] >> 48) & 0xffff) == 0x0101)
+                prog[j] = E(0x0101, 0x0010,
+                            i + 1 < 3 ? uint32_t(cmd.dma_addr + off[i + 1]) : 0u);
+    }
+    rc = rk_npu_mem_sync(domain->ctx, &cmd, RK_NPU_SYNC_TO_DEVICE);
+    auto* t = static_cast<rknpu_task*>(task.vaddr);
+    std::memset(t, 0, 3 * sizeof(rknpu_task));
+    for (int i = 0; i < 3; ++i) {
+        t[i].regcmd_addr = cmd.dma_addr + off[i];
+        t[i].regcfg_amount = uint32_t(len[i] - 4);
+        t[i].op_idx = 1;
+        t[i].enable_mask = i == 2 ? 0x38u : 0x18u;
+        t[i].int_mask = i == 2 ? 0xc00u : 0x300u;
+        t[i].int_clear = 0x1ffff;
+        t[i].regcfg_offset = i == 1 ? 584u : 0u;
+    }
+    if (!rc) rc = rk_npu_mem_sync(domain->ctx, &task, RK_NPU_SYNC_TO_DEVICE);
+    if (!rc) {
+        rknpu_submit job{};
+        job.flags = RKNPU_JOB_PC;
+        job.timeout = 6000;
+        job.task_number = 3;
+        job.task_obj_addr = task.obj_addr;
+        job.core_mask = 0;
+        job.subcore_task[0] = {0, 3};
+        job.fence_fd = -1;
+        if (ioctl(domain->ctx->fd, IOCTL_SUBMIT, &job) < 0) {
+            std::fprintf(stderr, "lut3 ioctl errno=%d\n", errno);
+            rc = RK_NPU_ERR_SUBMIT;
+        }
+    }
+    rk_npu_mem_free(domain->ctx, &cmd);
+    rk_npu_mem_free(domain->ctx, &task);
+    return rc;
+}
+
+extern "C" int rk_npu_rk3562_submit_body(
+    rk_npu_iommu_domain* domain, const uint64_t* words, int len,
+    uint32_t op_enable, uint32_t op_idx) {
+    if (!domain || !domain->ctx || !words || len <= 0) return RK_NPU_ERR_PARAM;
+    rk_npu_mem cmd{}, task{};
+    int rc = rk_npu_mem_alloc(domain, (size_t(len) + 8) * sizeof(uint64_t),
+                              RK_NPU_MEM_DATA_DEFAULT, &cmd);
+    if (!rc) rc = rk_npu_mem_alloc(domain, sizeof(rknpu_task),
+                                   RK_NPU_MEM_TASK_PAGED, &task);
+    if (!rc) {
+        std::vector<std::vector<uint64_t>> bodies{
+            std::vector<uint64_t>(words, words + len)};
+        const std::vector<int> base{0};
+        d::ChainCfg cfg{op_enable, op_idx, op_enable};
+        d::write_chain(static_cast<uint64_t*>(cmd.vaddr),
+                       static_cast<rknpu_task*>(task.vaddr), cmd.dma_addr,
+                       bodies, base, cfg);
+        rc = rk_npu_mem_sync(domain->ctx, &cmd, RK_NPU_SYNC_TO_DEVICE);
+        if (!rc) rc = rk_npu_mem_sync(domain->ctx, &task, RK_NPU_SYNC_TO_DEVICE);
+        if (!rc) rc = d::do_submit(domain->ctx->fd, task.obj_addr, 1,
+                                   domain->id, 500, true);
+    }
+    if (cmd.handle) rk_npu_mem_free(domain->ctx, &cmd);
+    if (task.handle) rk_npu_mem_free(domain->ctx, &task);
+    return rc;
+}
+
+extern "C" int rk_npu_rk3562_gemm_plan_run_f16_custom(
+    rk_npu_rk3562_gemm_plan* p, int M, const uint16_t* a, uint16_t* c,
+    const uint64_t* body_words, int body_len) {
+    if (!p || !a || !c || !body_words || body_len <= 0 || M <= 0 || M > p->M)
+        return RK_NPU_ERR_PARAM;
+    const size_t m = p->tile_m, n = p->tile_n, k = p->tile_k;
+    auto* dst = static_cast<uint16_t*>(p->a.vaddr);
+    std::memset(dst, 0, p->a.size);
+    for (size_t r = 0; r < size_t(M); ++r)
+        for (size_t col = 0; col < k; ++col)
+            dst[r * k + col] = col < size_t(p->K)
+                ? a[r * p->K + col] : uint16_t(0);
+    int rc = rk_npu_mem_sync(p->ctx, &p->a, RK_NPU_SYNC_TO_DEVICE);
+    if (rc) return rc;
+    rk_npu_mem tin{}, tout{};
+    rc = rk_npu_mem_alloc(p->domain, 64, RK_NPU_MEM_DATA_DEFAULT, &tin);
+    if (!rc) rc = rk_npu_mem_alloc(p->domain, 64, RK_NPU_MEM_DATA_DEFAULT, &tout);
+    if (!rc) {
+        std::memset(tin.vaddr, 0, 64);
+        rc = rk_npu_mem_sync(p->ctx, &tin, RK_NPU_SYNC_TO_DEVICE);
+    }
+    if (!rc)
+        rc = submit_one_body(p, make_lut_exp_table(tin.dma_addr, tout.dma_addr),
+                             0x18u, 30u);
+    std::fprintf(stderr, "custom table rc=%d\n", rc);
+    if (tin.handle) rk_npu_mem_free(p->ctx, &tin);
+    if (tout.handle) rk_npu_mem_free(p->ctx, &tout);
+    if (rc) return rc;
+    std::vector<uint64_t> body(body_words, body_words + body_len);
+    auto patch = [&](uint32_t target, uint32_t reg, uint32_t value) {
+        for (auto& w : body)
+            if ((w & 0xffff) == reg && ((w >> 48) & 0xffff) == target)
+                w = E(target, reg, value);
+    };
+    patch(0x0201, 0x1070, uint32_t(p->a.dma_addr));
+    patch(0x0201, 0x1110, uint32_t(p->b.dma_addr));
+    patch(0x1001, 0x4020, uint32_t(p->c.dma_addr));
+    patch(0x2001, 0x501c, 0);
+    patch(0x2001, 0x5020, 0);
+    patch(0x1001, 0x4068,
+          uint32_t(rknpu2_matmul_open::bits::float_to_half(2040.0f)) << 16);
+    patch(0x1001, 0x4080, 0);
+    patch(0x1001, 0x4084, 1);
+    patch(0x1001, 0x4088, 0);
+    const char* en_s = std::getenv("CUSTOM_EN");
+    const char* op_s = std::getenv("CUSTOM_OP");
+    const uint32_t en = en_s ? uint32_t(std::strtoul(en_s, nullptr, 0)) : 0x1fu;
+    const uint32_t op = op_s ? uint32_t(std::strtoul(op_s, nullptr, 0)) : 157u;
+    rc = submit_one_body(p, body, en, op);
+    std::fprintf(stderr, "custom body rc=%d en=%u op=%u\n", rc, en, op);
+    if (rc) return rc;
+    rc = rk_npu_mem_sync(p->ctx, &p->c, RK_NPU_SYNC_FROM_DEVICE);
+    if (rc) return rc;
+    const auto* ch = static_cast<const uint16_t*>(p->c.vaddr);
+    for (size_t r = 0; r < size_t(M); ++r)
+        for (size_t col = 0; col < n; ++col)
+            c[r * p->N + col] = rknpu2_matmul_open::bits::float_to_half(
+                half_to_float(ch[(col / 4) * m * 4 + r * 4 + col % 4]));
     return RK_NPU_OK;
 }
 
