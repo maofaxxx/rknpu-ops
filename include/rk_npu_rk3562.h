@@ -156,8 +156,13 @@ int rk_npu_rk3562_quant_f16(rk_npu_iommu_domain* domain, int M, int N, int K, in
 /* Resident packed quantized weights.  weight_bits=4 validates [-8,7] once at
  * upload; codes still occupy one int8_t each and use the INT8 kernel.  k_tile
  * and tile_n select the GEMM tiling (0 = default); tile_n must be a multiple
- * of 16.  A handle matches a run when N, K, weight_bits and tiling agree.
- * Each handle owns a reusable GEMM scratch chain and is not thread-safe. */
+ * of 16. Without a tiling the weights take the native layout of the NPU tile
+ * program and every run is a plain INT8 matmul. Automatic K tiling budgets
+ * for 64-row prefill blocks; larger M is split into blocks that fit the CBUF
+ * without changing packed weight strides.
+ * A handle matches a run when N, K, weight_bits and tiling agree.
+ * GEMM scratch is reused between calls on the thread that runs it; a handle
+ * is not thread-safe. */
 typedef struct rk_npu_rk3562_quant_b rk_npu_rk3562_quant_b;
 rk_npu_rk3562_quant_b* rk_npu_rk3562_quant_b_create(
     rk_npu_iommu_domain* domain, int N, int K, int weight_bits, int k_tile, int tile_n);

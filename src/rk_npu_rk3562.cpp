@@ -21,6 +21,12 @@
 #include <arm_neon.h>
 #endif
 
+struct PackedBImpl;
+// INT8 matmul over weights in the native layout, see "Streaming INT8 matmul".
+template <typename Output, typename Epilogue>
+int run_stream_gemm(rk_npu_iommu_domain* domain, const PackedBImpl* p, int M, int N, int K,
+                    const int8_t* codes, Output* c, Epilogue epilogue);
+
 namespace {
 
 constexpr size_t TileM = 256;
@@ -71,6 +77,10 @@ struct TileBuffers {
     bool bias_static = false;
     bool c_shared = false;
     bool a_shared = false;
+    size_t a_slots = 0;       /* staged A slots of the pending chain; 0 = one per task */
+    bool share_input = false; /* single M tile: one staged A slot per K tile */
+    bool resident = false;    /* weights stay in their own memory: no B staging buffer */
+    bool stage_b = true;      /* the current call stages B; resident weights never do */
 
     ~TileBuffers() { reset(); }
 
@@ -86,6 +96,10 @@ struct TileBuffers {
         a_stride = b_stride = operand_stride = 0;
         weight_word = input_word = command_stride = body_words = 0;
         full_tasks = patch_words = 0;
+        a_slots = 0;
+        share_input = false;
+        resident = false;
+        stage_b = true;
         enable = 0xd;
         c_stride = TileOutputBytes;
         tile_m = TileM;
@@ -124,6 +138,11 @@ size_t k_tile_cap_for(size_t tile_m, size_t tile_n, TilePrecision precision) {
     return (192 * 1024) / ((tile_m + tile_n) * k_element_size(precision));
 }
 
+/* Resident INT8 weights use most of the CBUF for one tile: eleven 32 KiB banks.
+ * Each task costs a fixed amount on top of its bytes, so bigger tiles stream
+ * weights faster; the 192 KiB generic budget would leave the banks idle. */
+constexpr size_t QuantTileBytes = 11 * 32 * 1024;
+
 size_t k_tile_cap(TilePrecision precision) {
     return k_tile_cap_for(TileM, TileN, precision);
 }
@@ -136,10 +155,22 @@ size_t k_align_up(size_t value, size_t align) {
     return align ? (value + align - 1) / align * align : value;
 }
 
-/* Quantized calls are often decode-shaped (M = 1).  Shrink the A/C tile to
- * the next multiple of 16 rows instead of computing a full 256-row tile. */
+/* Quantized calls use small row tiles instead of unconditionally computing a
+ * full 256-row tile.  A decode step has one row; the NPU accepts a four-row
+ * feature grain and every empty row of the 16-row tile costs time (one and
+ * two rows are slower again). */
 size_t quant_tile_m(size_t rows) {
-    return std::min(TileM, std::max<size_t>(16, (rows + 15) / 16 * 16));
+    if (rows <= 4) return 4;
+    return std::min(TileM, (rows + 15) / 16 * 16);
+}
+
+// Resident weights fix K at upload time. Split larger prefill batches along M
+// rather than changing that packed K stride to fit the CBUF budget.
+size_t quant_resident_tile_m(size_t rows, size_t tile_k, size_t tile_n) {
+    const size_t capacity = QuantTileBytes / tile_k;
+    if (capacity <= tile_n) return 0;
+    const size_t limit = std::min(TileM, (capacity - tile_n) / 16 * 16);
+    return std::min(rows, limit);
 }
 
 size_t resolve_k_tile(size_t K, int k_tile, int split_k, TilePrecision precision,
@@ -212,6 +243,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
     buffers.tile_n = tile_n;
     buffers.tile_k = tile_k;
     buffers.wide = wide;
+    buffers.resident = resident;
     buffers.c_stride = tile_m * tile_n * (wide && half_output ? sizeof(uint16_t) : sizeof(float));
     const bool fused = op != RK_NPU_FUSE_NONE || (wide && fuse_residual);
     const bool wide_add = wide && fused;
@@ -236,6 +268,15 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
     const uint32_t need_banks = uint32_t((tile_bytes + 32767) / 32768);
     if (!wide && need_banks > cbuf_banks) cbuf_banks = std::min<uint32_t>(11, need_banks);
     const uint32_t line_grains = 512 / k_blocks;
+    // The upper field of 0x1040 is the CBUF bank the weights start at, so
+    // they start right after the banks the input tile fills: for INT8 one
+    // 32 KiB bank per 512 input lines.  Starting them after the tile-sized
+    // count starved the weight stream; board sweeps show 10-18% faster
+    // weights with the minimum and wrong results when more than 512 lines
+    // share a bank.  Other precisions keep the previous count until their
+    // line layout is measured.
+    const size_t input_banks = std::max<size_t>(1, (tile_m * k_bytes + 32767) / 32768);
+    const uint32_t weight_start_bank = precision == TilePrecision::INT8 && !wide ? uint32_t(input_banks) : cbuf_banks;
     const uint32_t feature_grains = wide ? 0x000f : uint32_t(tile_m - 1);
     const uint32_t mode = static_cast<uint32_t>(precision);
     buffers.a_stride = standalone_add ? 2 * operand_bytes :
@@ -331,7 +372,7 @@ int prepare_tile(rk_npu_iommu_domain* domain, TileBuffers& buffers, TilePrecisio
         E(0x0201, 0x1034, uint32_t(tile_m)),
         E(0x0201, 0x1038, 0x00000008),
         E(0x0201, 0x103c, k_blocks << 16),
-        E(0x0201, 0x1040, cbuf_banks << 25),
+        E(0x0201, 0x1040, weight_start_bank << 25),
         E(0x0201, 0x1044, 0x00010000 | k_blocks),
         E(0x0201, 0x1048, 0x0000000b),
         E(0x0201, 0x104c, 0x00010001),
@@ -680,16 +721,20 @@ int submit_chain(TileBuffers& buffers, size_t count, bool sync_output = true,
         tail[3] = E(T_PC, R_OPERATION_ENABLE, buffers.enable);
         if (!buffers.gelu) tasks[i].regcfg_amount = uint32_t(body);
     }
+    // Only this chain's bodies were written: the clean stops at its last tail
+    // instead of covering every slot of the buffer.
+    const size_t command_bytes =
+        (prefix + (count - 1) * stride + (count <= full ? body_words : patch_body) + 4) * sizeof(uint64_t);
     int rc = sync_input ?
-        sync_prefix(buffers.ctx, buffers.a, count * buffers.a_stride, RK_NPU_SYNC_TO_DEVICE) :
-        RK_NPU_OK;
+        sync_prefix(buffers.ctx, buffers.a, (buffers.a_slots ? buffers.a_slots : count) * buffers.a_stride,
+                    RK_NPU_SYNC_TO_DEVICE) : RK_NPU_OK;
     if (rc != RK_NPU_OK) return rc;
-    if (buffers.b_stride) {
+    rc = sync_prefix(buffers.ctx, buffers.commands, command_bytes, RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+    if (buffers.b_stride && buffers.stage_b) {
         rc = sync_prefix(buffers.ctx, buffers.b, count * buffers.b_stride, RK_NPU_SYNC_TO_DEVICE);
         if (rc != RK_NPU_OK) return rc;
     }
-    rc = sync_prefix(buffers.ctx, buffers.commands, (prefix + count * stride) * sizeof(uint64_t), RK_NPU_SYNC_TO_DEVICE);
-    if (rc != RK_NPU_OK) return rc;
     if (g_deferred_chains) {
         g_deferred_chains->push_back({words, body_words, stride, count});
         return RK_NPU_OK;
@@ -762,12 +807,34 @@ struct BSource {
     size_t tiles_per_segment;
     size_t tile_bytes;
     size_t k_tiles;
+    // Set for weights in the native layout: run_gemm takes the streaming path.
+    const PackedBImpl* stream = nullptr;
 
     uint64_t dma(size_t nt, size_t kt) const {
         const size_t tile = nt * k_tiles + kt;
         const size_t seg = tile / tiles_per_segment;
         const size_t off = (tile % tiles_per_segment) * tile_bytes;
         return segments[seg].dma_addr + off;
+    }
+};
+
+/* INT8 accumulator with one scale per matrix row (row stride ld) and one per
+ * column.  run_gemm stores it with a loop the compiler can vectorize. */
+template <typename Output>
+struct QuantEpilogue {
+    const float* row_scale;
+    const float* col_scale;
+    size_t ld;
+
+    static Output scale(uint32_t bits, float rows, float cols) {
+        int32_t value;
+        std::memcpy(&value, &bits, sizeof(value));
+        const float scaled = (float(value) * rows) * cols;
+        if constexpr (std::is_same_v<Output, float>) return scaled;
+        else return rknpu2_matmul_open::bits::float_to_half(scaled);
+    }
+    Output operator()(uint32_t bits, size_t index, size_t col) const {
+        return scale(bits, row_scale[index / ld], col_scale[col]);
     }
 };
 
@@ -790,6 +857,18 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
         uint64_t(K) * N > PTRDIFF_MAX / sizeof(*b) / batches ||
         uint64_t(M) * N > PTRDIFF_MAX / sizeof(*c) / batches)
         return RK_NPU_ERR_PARAM;
+    if (resident_b && resident_b->stream) {
+        // Native-layout weights only run as a plain single-batch INT8 matmul.
+        if (precision != TilePrecision::INT8 || !std::is_same_v<Input, int8_t> ||
+            !std::is_same_v<Accumulator, uint32_t> || HalfOutput || batches != 1 ||
+            op != RK_NPU_FUSE_NONE || operand || gelu_bias || transpose_a || transpose_b ||
+            device_a || reuse_b || !copy_output || lda || ldb || ldc || a_batch_stride ||
+            b_batch_stride || c_batch_stride) {
+            return RK_NPU_ERR_PARAM;
+        }
+        return run_stream_gemm<Output>(domain, resident_b->stream, M, N, K,
+                                       reinterpret_cast<const int8_t*>(a), c, epilogue);
+    }
     const int a_ld = lda > 0 ? lda : (transpose_a ? M : K);
     const int b_ld = ldb > 0 ? ldb : (transpose_b ? K : N);
     const int c_ld = ldc > 0 ? ldc : N;
@@ -801,6 +880,10 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                              (transpose_b ? size_t(N) * b_ld : size_t(K) * b_ld);
     const size_t c_bstride = c_batch_stride ? c_batch_stride : size_t(M) * c_ld;
 
+    if (resident_b && precision == TilePrecision::INT8 && k_tile_override) {
+        tile_m = quant_resident_tile_m(tile_m, k_tile_override, tile_n);
+        if (!tile_m) return RK_NPU_ERR_PARAM;
+    }
     const bool want_wide = (tile_m == TileM && tile_n == TileN && k_tile_override == 0) &&
                            !HalfOutput &&
                            std::getenv("RK_NPU_GEMM_NO_WIDE") == nullptr &&
@@ -820,7 +903,12 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                       (scratch ? scratch->wide
                                : (tile_n == size_t(N) && tile_n >= 256)));
     const size_t element_size = k_element_size(precision);
-    const size_t tile_k_cap = k_tile_cap_for(tile_m, tile_n, precision);
+    // The core addresses weights and inputs in whole K blocks.  A tile cut to
+    // an unaligned cap misplaces every column group but the first, so the cap
+    // is a whole number of blocks, as in resolve_k_tile.
+    const size_t k_align = k_tile_align(precision);
+    const size_t tile_k_cap = (resident_b && precision == TilePrecision::INT8 ?
+        QuantTileBytes / (tile_m + tile_n) : k_tile_cap_for(tile_m, tile_n, precision)) / k_align * k_align;
     size_t tile_k = wide ? size_t(K) :
                     k_tile_override ? k_tile_override : reduction_tile(K, precision);
     if (!wide && tile_k > tile_k_cap) tile_k = tile_k_cap;
@@ -855,7 +943,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
         const size_t weight_bytes = tile_n * k_bytes;
         const size_t a_bytes = (op != RK_NPU_FUSE_NONE) ? weight_offset + weight_bytes :
                                operand_offset + (gelu_bias ? (tile_n * sizeof(float)) : 0);
-        const size_t b_bytes = (op != RK_NPU_FUSE_NONE) ? 0 : weight_bytes;
+        const size_t b_bytes = (op != RK_NPU_FUSE_NONE || resident_b) ? 0 : weight_bytes;
         const size_t c_bytes = tile_m * tile_n * sizeof(float);
         constexpr size_t max_dma_bytes = 512 * 1024;
         if (a_bytes) slots = std::min(slots, max_dma_bytes / a_bytes);
@@ -863,16 +951,29 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
         if (c_bytes) slots = std::min(slots, max_dma_bytes / c_bytes);
         if (slots < 1) slots = 1;
     }
-    if (!buffers.commands.handle) {
-        const int prepared = prepare_tile(domain, buffers, precision, tile_k, false,
+    // Resident weights are read from their own memory, so the chain never
+    // stages B: no B buffer, and no B cache clean before each submit.
+    const bool resident = resident_b != nullptr;
+    if (!buffers.commands.handle || (!resident && buffers.resident)) {
+        if (buffers.commands.handle) buffers.reset();
+        const int prepared = prepare_tile(domain, buffers, precision, tile_k, resident,
                                           HalfOutput, op, slots, false, gelu_bias != nullptr, tile_m, tile_n, wide);
         if (prepared != RK_NPU_OK) return prepared;
     } else if (buffers.tile_m != tile_m || buffers.tile_n != tile_n ||
                buffers.tile_k != tile_k || buffers.wide != wide) {
         return RK_NPU_ERR_PARAM;
     }
+    buffers.stage_b = !resident;
 
-    struct Tile { size_t batch, m, n, k; };
+    // A call without a fused operand stages one packed input slot per (M, K)
+    // tile inside a chain and points every task of that tile at it, instead of
+    // restaging the same rows for each N tile.  Slots are renumbered per chain.
+    const size_t a_tiles = m_tiles * k_tiles;
+    buffers.share_input = batches == 1 && a_tiles <= ChainSlots && !operand && !gelu_bias &&
+                          !device_a && !wide;
+    std::vector<unsigned char> staged(buffers.share_input ? a_tiles : 0, 0);
+    std::vector<size_t> slot_of(buffers.share_input ? a_tiles : 0, 0);
+    struct Tile { size_t batch, m, n, k, a_slot; };
     Tile queued[ChainSlots];
     size_t count = 0;
     std::vector<Accumulator> partial(k_tiles > 1 ? size_t(tile_m) * tile_n : 0);
@@ -886,6 +987,11 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                             (!wide || std::getenv("RK_NPU_GEMM_C_SYNC") != nullptr);
         buffers.full_tasks = (wide && count > 2) ? 2 : 0;
         buffers.patch_words = (wide && count > 2) ? (buffers.fuse_add ? 14 : 13) : 0;
+        if (buffers.share_input) {
+            size_t used = 0;
+            for (size_t i = 0; i < count; ++i) used = std::max(used, queued[i].a_slot + 1);
+            buffers.a_slots = used;
+        }
         const int rc = submit_chain(buffers, count, sync_c, device_a == nullptr);
         if (rc != RK_NPU_OK) return rc;
         if (!copy_output) {
@@ -893,11 +999,14 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
             return RK_NPU_OK;
         }
         for (size_t i = 0; i < count; ++i) {
-            const auto [batch, m, n, k] = queued[i];
+            const auto [batch, m, n, k, a_slot] = queued[i];
+            (void)a_slot;
             const size_t rows = std::min(tile_m, size_t(M) - m);
             const size_t cols = std::min(tile_n, size_t(N) - n);
             const auto* output = reinterpret_cast<const TileOutput*>(
                 static_cast<const char*>(buffers.c.vaddr) + i * buffers.c_stride);
+            // Output slots are cold after the FROM_DEVICE sync; start the misses early.
+            if (i + 2 < count) __builtin_prefetch(static_cast<const char*>(buffers.c.vaddr) + (i + 2) * buffers.c_stride);
             if constexpr (!HalfOutput && std::is_same_v<Input, uint16_t> &&
                           std::is_same_v<Output, float>) {
                 if (op == RK_NPU_FUSE_NONE && !gelu_bias && k_tiles == 1 &&
@@ -916,6 +1025,27 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         continue;
                     }
                 }
+                if constexpr (std::is_same_v<Epilogue, QuantEpilogue<Output>> && !HalfOutput) {
+                    // One row scale for the whole row: no per-element division.
+                    const float row_scale = epilogue.row_scale[offset / c_ld];
+                    const float* col_scale = epilogue.col_scale + n;
+                    const auto* values = reinterpret_cast<const uint32_t*>(output + row * tile_n);
+                    Output* dst = c + offset;
+                    if (k_tiles == 1) {
+                        for (size_t col = 0; col < cols; ++col)
+                            dst[col] = QuantEpilogue<Output>::scale(values[col], row_scale, col_scale[col]);
+                    } else {
+                        Accumulator* sum = partial.data() + row * tile_n;
+                        const bool first = k == 0;
+                        const bool last = k + tile_k >= size_t(K);
+                        for (size_t col = 0; col < cols; ++col)
+                            sum[col] = (first ? Accumulator{} : sum[col]) + values[col];
+                        if (last)
+                            for (size_t col = 0; col < cols; ++col)
+                                dst[col] = QuantEpilogue<Output>::scale(sum[col], row_scale, col_scale[col]);
+                    }
+                    continue;
+                }
                 for (size_t col = 0; col < cols; ++col) {
                     if constexpr (HalfOutput) {
                         c[offset + col] = output[row * tile_n + col];
@@ -932,6 +1062,8 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
             }
         }
         count = 0;
+        buffers.a_slots = 0;
+        std::fill(staged.begin(), staged.end(), 0);
         return RK_NPU_OK;
     };
 
@@ -946,7 +1078,15 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                 const size_t cols = std::min(tile_n, size_t(N) - n);
                 for (size_t k = 0; k < size_t(K); k += tile_k) {
                     const size_t reduction = std::min(tile_k, size_t(K) - k);
-                    auto* packed_a = reinterpret_cast<Input*>(static_cast<char*>(buffers.a.vaddr) + count * buffers.a_stride);
+                    size_t a_slot = count;
+                    if (buffers.share_input) {
+                        const size_t tile = m / tile_m * k_tiles + k / tile_k;
+                        if (staged[tile]) a_slot = slot_of[tile];
+                        else slot_of[tile] = a_slot;
+                        staged[tile] = 1;
+                    }
+                    const bool stage = a_slot == count;
+                    auto* packed_a = reinterpret_cast<Input*>(static_cast<char*>(buffers.a.vaddr) + a_slot * buffers.a_stride);
                     Input* packed_b_slot = nullptr;
                     if (operand) {
                         auto* packed_operand = packed_a + tile_m * tile_k;
@@ -965,7 +1105,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         std::copy_n(gelu_bias + n, cols, channel_bias);
                         std::fill(channel_bias + cols, channel_bias + tile_n, 0.0f);
                     }
-                    if (!device_a && (rows != tile_m || reduction != tile_k))
+                    if (stage && !device_a && (rows != tile_m || reduction != tile_k))
                         std::fill_n(packed_a, tile_m * tile_k, Input{});
                     if (device_a) {
                         auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
@@ -974,16 +1114,23 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                                                 size_t(m) * size_t(K)) * sizeof(Input);
                         words[count * buffers.command_stride + buffers.input_word] =
                             E(0x0201, InputAddressReg, uint32_t(a_dma));
+                    } else if (!stage) {
+                        // The input slot already holds this K tile.
                     } else if (transpose_a) {
                         for (size_t row = 0; row < rows; ++row)
                             for (size_t z = 0; z < reduction; ++z)
                                 packed_a[row * tile_k + z] = batch_a[(k + z) * a_ld + m + row];
                     } else if (a_ld == int(K) && reduction == tile_k) {
-                        std::memcpy(packed_a, batch_a + size_t(m) * size_t(K),
-                                    rows * tile_k * sizeof(Input));
-                        if (rows < tile_m)
+                        // K tiles are strided by the full row width in row-major A.
+                        for (size_t row = 0; row < rows; ++row) {
+                            std::memcpy(packed_a + row * tile_k,
+                                        batch_a + (m + row) * size_t(K) + k,
+                                        tile_k * sizeof(Input));
+                        }
+                        if (rows < tile_m) {
                             std::fill_n(packed_a + rows * tile_k,
                                         (tile_m - rows) * tile_k, Input{});
+                        }
                     } else {
                         for (size_t row = 0; row < rows; ++row)
                             std::copy_n(batch_a + (m + row) * a_ld + k, reduction, packed_a + row * tile_k);
@@ -1024,6 +1171,12 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                             E(0x0201, WeightAddressReg,
                               uint32_t(buffers.b.dma_addr + count * buffers.b_stride));
                     }
+                    if (buffers.share_input) {
+                        auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+                        words[count * buffers.command_stride + buffers.input_word] =
+                            E(0x0201, InputAddressReg,
+                              uint32_t(buffers.a.dma_addr + a_slot * buffers.a_stride));
+                    }
                     if (wide && count >= 2) {
                         /* The vendor chain reuses the CNA/DPU setup from the
                          * second full task and patches only addresses and the
@@ -1058,7 +1211,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
                         static_assert(std::size(patch) == 14);
                         std::copy_n(patch, 14, slot);
                     }
-                    queued[count++] = {batch, m, n, k};
+                    queued[count++] = {batch, m, n, k, a_slot};
                     if (count == slots) {
                         const int rc = flush();
                         if (rc != RK_NPU_OK) return rc;
@@ -1109,9 +1262,12 @@ struct PackedBImpl {
     int weight_bits = 8;
     std::vector<rk_npu_mem> segments;
     bool uploaded = false;
-    mutable TileBuffers scratch;
+    // Weights in the native layout of the streaming tile program (one buffer).
+    bool stream = false;
+    // Column scales checked by run_quant; they never change after the upload.
+    mutable const float* checked_scales = nullptr;
 
-    explicit PackedBImpl(rk_npu_iommu_domain* d) : domain(d), scratch{d->ctx} {}
+    explicit PackedBImpl(rk_npu_iommu_domain* d) : domain(d) {}
     ~PackedBImpl() {
         for (auto& segment : segments)
             if (segment.handle) rk_npu_mem_free(domain->ctx, &segment);
@@ -1125,6 +1281,757 @@ struct rk_npu_rk3562_packed_b {
 struct rk_npu_rk3562_quant_b {
     void* impl;
 };
+
+namespace {
+
+/* Streaming INT8 matmul.
+ *
+ * A decode step is bounded by how fast the core streams weights, and the
+ * vendor runtime gets more out of that stream than the tiled path above: a
+ * task keeps whole column chunks (up to 8176) in flight, the weights sit in
+ * the vendor's native layout (N/16, K/32, 16, 32), the inputs of a row part
+ * are loaded once and every column chunk after the first reads them back,
+ * and from the third task on a submit only patches addresses.
+ * The register program is the one the vendor runtime sends for these shapes,
+ * read off the kernel driver interface of vendor matmul calls; its limits
+ * come from the same observation:
+ *   - K above 4096 is split into segments with one partial output each;
+ *   - the inputs of a task have to fit the CBUF banks given to them, so the
+ *     row count of a task is capped by the K length (StreamInputBlocks
+ *     below);
+ *   - the first two tasks of a submit carry the full tile setup. */
+constexpr size_t StreamTileN = 8176;
+constexpr size_t StreamSegmentK = 4096;
+/* Input blocks (64 K each) that fit six and five 32 KiB banks. */
+constexpr size_t StreamInputBlocks = 3072;
+constexpr size_t StreamNarrowBlocks = 2560;
+constexpr size_t StreamChainTasks = 64;
+constexpr size_t StreamScratchCount = 24;
+constexpr size_t StreamFullWords = 112;
+constexpr size_t StreamPatchWords = 13;   // 0x8028 and 0x802c included
+constexpr uint32_t StreamReuseFlag = 0x00001008;   // 0x1038 of every task but the first: bit 12 reads back loaded inputs
+static_assert(StreamChainTasks * sizeof(rknpu_task) <= BufferBytes);
+
+struct StreamSegment {
+    size_t k, tile_k;
+};
+
+struct StreamPlan {
+    struct Task {
+        size_t rows, tile_k, tile_n;
+        size_t part, chunk, seg;
+        size_t weight;          // byte offset in the weight buffer
+        size_t output;          // byte offset in the int32 output buffer
+        size_t output_bytes;
+        size_t word, words;     // register body in the command buffer
+        size_t weight_word;
+    };
+    size_t n_pad = 0, k_pad = 0, chunks = 0;
+    std::vector<StreamSegment> segments;
+    // Every row part holds a multiple of four rows, so an accumulator line
+    // holds whole rows; the padding rows carry zero input and are not stored.
+    std::vector<size_t> part_rows, part_real, part_offset;   // A slot of every row part
+    std::vector<Task> tasks;                      // row part, column chunk, K segment
+    std::vector<size_t> chain_start;
+    size_t command_words = 0, output_bytes = 0, input_bytes = 0;
+};
+
+/* Whether the core takes six CBUF banks of inputs for a tile of `tile_n`
+ * columns and `tile_k` K, the weights starting right after them.  The vendor
+ * runtime leaves six for the K lengths below from the given column-group
+ * count on, and with six the core stalls the job exactly there: measured for
+ * one row over every tile_n/16 from 1 to 80 and more up to 511 at every K up
+ * to 4096, where five completed every one of those tiles. */
+bool stream_six(size_t tile_n, size_t tile_k) {
+    size_t from = 0;   // first column-group count that rejects six banks
+    switch (tile_k / 64) {
+        case 35: from = 11; break;
+        case 37: from = 7; break;
+        case 38: from = 6; break;
+        case 39: from = 5; break;
+        case 41: case 42: from = 4; break;
+        case 43: case 44: case 45: case 46: case 47: from = 3; break;
+        case 49: case 50: case 51: case 52: case 53: case 54: case 55:
+        case 56: case 57: case 58: case 59: case 60: case 61: case 62: case 63: from = 2; break;
+        default: break;
+    }
+    return from == 0 || tile_n / 16 < from;
+}
+
+/* CBUF banks of inputs of the tasks of one row part and K segment: 0x1018
+ * takes the count in both of its bank fields and 0x1040 the bank the weights
+ * start at.  Every column chunk of the row part keeps the banks of its first
+ * chunk, because it reads the loaded inputs back: the vendor runtime counts
+ * the whole N, not the chunk.  Up to seven banks of weights it gives the
+ * inputs 8 - ceil(n * tile_k / 32768) banks for as long as they fit them;
+ * more inputs, or a tile of eight banks on, take six where the core accepts
+ * them and five elsewhere. */
+uint32_t stream_input_banks(size_t rows, size_t n, size_t tile_k) {
+    const size_t banks = (n * tile_k + 32767) / 32768;
+    if (banks >= 8 || rows * tile_k > (8 - banks) * 32768)
+        return stream_six(n, tile_k) ? 6 : 5;
+    return uint32_t(8 - banks);
+}
+
+StreamPlan make_stream_plan(size_t M, size_t N, size_t K) {
+    StreamPlan plan;
+    plan.n_pad = k_align_up(N, 16);
+    for (size_t k = 0; k < K; k += StreamSegmentK) {
+        const size_t tile_k = k_align_up(std::min(StreamSegmentK, K - k), 64);
+        plan.segments.push_back({k, tile_k});
+    }
+    plan.k_pad = plan.segments.back().k + plan.segments.back().tile_k;
+    size_t limit = std::numeric_limits<size_t>::max();
+    for (const StreamSegment& segment : plan.segments) {
+        // What the inputs of a task may fill: six banks, or five where the
+        // core rejects six.
+        const size_t blocks = stream_six(plan.n_pad, segment.tile_k) ? StreamInputBlocks : StreamNarrowBlocks;
+        limit = std::min(limit, blocks / (segment.tile_k / 64));
+    }
+    limit = limit / 4 * 4;
+    const size_t parts = (std::max(M, size_t(4)) - 1) / limit + 1;
+    for (size_t part = 0; part < parts; ++part) {
+        const size_t rows = (part + 1) * M / parts - part * M / parts;
+        const size_t padded = rows == 1 ? 1 : k_align_up(std::max(rows, size_t(4)), 4);
+        plan.part_offset.push_back(plan.input_bytes);
+        plan.part_real.push_back(rows);
+        plan.part_rows.push_back(padded);
+        plan.input_bytes += padded * plan.k_pad;
+    }
+    plan.chunks = (plan.n_pad - 1) / StreamTileN + 1;
+    const size_t chunks_per_chain = std::max<size_t>(1, StreamChainTasks / plan.segments.size());
+    for (size_t part = 0; part < parts; ++part) {
+        for (size_t chunk = 0; chunk < plan.chunks; ++chunk) {
+            if (chunk % chunks_per_chain == 0) plan.chain_start.push_back(plan.tasks.size());
+            const size_t tile_n = std::min(StreamTileN, plan.n_pad - chunk * StreamTileN);
+            for (const StreamSegment& segment : plan.segments) {
+                plan.tasks.push_back({plan.part_rows[part], segment.tile_k, tile_n, part, chunk,
+                                      size_t(&segment - plan.segments.data()),
+                                      segment.k * plan.n_pad + chunk * StreamTileN * segment.tile_k,
+                                      plan.output_bytes, tile_n * plan.part_rows[part] * sizeof(int32_t),
+                                      0, 0, 0});
+                plan.output_bytes += tile_n * plan.part_rows[part] * sizeof(int32_t);
+            }
+        }
+    }
+    return plan;
+}
+
+/* Loader timing register (0x1010) of a task, in grains of four.  The vendor
+ * runtime's values for 64 K blocks and row counts 1, 2, 4 and 8 are all
+ * 14 + ceil(128 / (rows * k_blocks) + a) with a = 1 for one row, 0 for two to
+ * seven rows and -1 from eight rows on, never below 14. */
+uint32_t stream_grains(size_t rows, size_t tile_k) {
+    const size_t blocks = rows * (tile_k / 64);
+    const long long bias = rows == 1 ? 1 : rows >= 8 ? -1 : 0;
+    const long long width = static_cast<long long>(blocks);
+    const long long scaled = 128 + bias * width;
+    const long long extra = scaled <= 0 ? 0 : (scaled + width - 1) / width;
+    return uint32_t(4 * (14 + extra));
+}
+
+struct StreamScratch {
+    TileBuffers buffers{nullptr};
+    StreamPlan plan;
+    const rk_npu_iommu_domain* owner = nullptr;
+    size_t M = 0, N = 0, K = 0;
+    bool ready = false;
+    uint64_t used = 0;
+};
+
+/* One workspace per (rows, N, K) and thread, shared by every handle: the
+ * command stream only depends on the shape, so a call patches the weight
+ * addresses of its own matrix into a stream that is already built.  Like the
+ * tiled chains, the entries live as long as the thread. */
+StreamScratch& stream_scratch(rk_npu_iommu_domain* domain, size_t M, size_t N, size_t K) {
+    static thread_local StreamScratch* const cache = new StreamScratch[StreamScratchCount];
+    uint64_t clock = 0;
+    for (size_t i = 0; i < StreamScratchCount; ++i) clock = std::max(clock, cache[i].used);
+    StreamScratch* chosen = nullptr;
+    for (size_t i = 0; i < StreamScratchCount; ++i) {
+        StreamScratch& entry = cache[i];
+        if (!entry.owner) {
+            chosen = &entry;
+            break;
+        }
+        if (entry.owner == domain && entry.M == M && entry.N == N && entry.K == K) {
+            entry.used = ++clock;
+            return entry;
+        }
+        if (!chosen || entry.used < chosen->used) chosen = &entry;
+    }
+    StreamScratch& entry = *chosen;
+    entry.buffers.reset();
+    entry.plan = make_stream_plan(M, N, K);
+    entry.buffers.ctx = domain->ctx;
+    entry.owner = domain;
+    entry.M = M;
+    entry.N = N;
+    entry.K = K;
+    entry.ready = false;
+    entry.used = ++clock;
+    return entry;
+}
+
+/* Writes the register bodies, their PC tails and the buffer sizes of a shape. */
+int stream_prepare(rk_npu_iommu_domain* domain, StreamScratch& scratch) {
+    StreamPlan& plan = scratch.plan;
+    TileBuffers& buffers = scratch.buffers;
+    // Pass 1: body lengths and offsets.  The first two tasks of a submit and
+    // every task whose tile differs from the one before it carry a full body.
+    size_t next = 0;
+    for (size_t c = 0; c < plan.chain_start.size(); ++c) {
+        const size_t first = plan.chain_start[c];
+        const size_t last = c + 1 < plan.chain_start.size() ? plan.chain_start[c + 1] : plan.tasks.size();
+        for (size_t i = first; i < last; ++i) {
+            StreamPlan::Task& task = plan.tasks[i];
+            const StreamPlan::Task& previous = plan.tasks[i - 1];
+            const bool same = i - first >= 2 && task.part == previous.part &&
+                              task.seg == previous.seg && task.rows == previous.rows &&
+                              task.tile_k == previous.tile_k && task.tile_n == previous.tile_n;
+            task.words = same ? StreamPatchWords + (i - first == 2 ? 1 : 0) : StreamFullWords;
+            task.word = next;
+            next = k_align_up(task.word + task.words + 4, 8);   // four tail words
+        }
+    }
+    plan.command_words = next;
+
+    int result = rk_npu_mem_alloc(domain, plan.input_bytes, WideDataFlags, &buffers.a);
+    if (result != RK_NPU_OK) return result;
+    result = rk_npu_mem_alloc(domain, plan.output_bytes, WideDataFlags, &buffers.c);
+    if (result != RK_NPU_OK) return result;
+    result = rk_npu_mem_alloc(domain, BufferBytes, RK_NPU_MEM_KERNEL_MAPPING, &buffers.task);
+    if (result != RK_NPU_OK) return result;
+    result = rk_npu_mem_alloc(domain, plan.command_words * sizeof(uint64_t), WideDataFlags,
+                              &buffers.commands);
+    if (result != RK_NPU_OK) return result;
+
+    auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+    std::fill_n(words, plan.command_words, uint64_t(0));
+    // Pass 2: bodies and tails.
+    for (size_t c = 0; c < plan.chain_start.size(); ++c) {
+        const size_t first = plan.chain_start[c];
+        const size_t last = c + 1 < plan.chain_start.size() ? plan.chain_start[c + 1] : plan.tasks.size();
+        for (size_t i = first; i < last; ++i) {
+            StreamPlan::Task& task = plan.tasks[i];
+            uint64_t* body = words + task.word;
+            const uint32_t rows = uint32_t(task.rows), tile_k = uint32_t(task.tile_k);
+            const uint32_t tile_n = uint32_t(task.tile_n), blocks = tile_k / 64;
+            const uint64_t input = buffers.a.dma_addr + plan.part_offset[task.part] +
+                                   plan.segments[task.seg].k * task.rows;
+            const uint64_t output = buffers.c.dma_addr + task.output;
+            // Each K segment of a row part starts a pass and loads the
+            // inputs; its column chunks continue it and read them back.
+            const uint32_t flag = task.chunk == 0 ? 0x00000008u : StreamReuseFlag;
+            if (task.words == StreamFullWords) {
+                const uint32_t grains = stream_grains(task.rows, task.tile_k);
+                const uint32_t input_banks = stream_input_banks(task.rows, plan.n_pad, task.tile_k);
+                const uint64_t full[] = {
+                    E(0x0201, 0x1004, 0x0000000e),
+                    E(0x0801, 0x3004, 0x0000000e),
+                    E(0x0201, 0x1038, flag),
+                    E(0x1001, 0x4004, 0x0000000e),
+                    E(0x0201, 0x100c, 0x10000000),
+                    E(0x0201, 0x1010, grains),
+                    E(0x0201, 0x1014, 0x00000009),
+                    E(0x0201, 0x1018, 0x00180000 | (input_banks << 8) | input_banks),
+                    E(0x0201, 0x101c, tile_n * tile_k),
+                    E(0x0201, 0x1020, 0x20000000 | tile_k),
+                    E(0x0201, 0x1024, 0x01010000 | tile_n),
+                    E(0x0201, 0x1028, tile_k),
+                    E(0x0201, 0x102c, rows << 16 | 1),
+                    E(0x0201, 0x1030, rows),
+                    E(0x0201, 0x1034, rows),
+                    E(0x0201, 0x1038, flag),
+                    E(0x0201, 0x103c, (rows * blocks) << 16),
+                    E(0x0201, 0x1040, input_banks << 25),
+                    E(0x0201, 0x1044, rows << 16 | rows * blocks),
+                    E(0x0201, 0x1048, 0x0000000b),
+                    E(0x0201, 0x104c, 0x00010001),
+                    E(0x0201, 0x1050, 0x00010001),
+                    E(0x0201, 0x1054, 0x00000000),
+                    E(0x0201, 0x1058, 0x00000000),
+                    E(0x0201, 0x105c, 0x00000000),
+                    E(0x0201, 0x1060, 0x00000000),
+                    E(0x0201, 0x1064, 0x00000000),
+                    E(0x0201, 0x1068, 0x00000000),
+                    E(0x0201, 0x106c, 0x00000020),
+                    E(0x0201, 0x1070, 0x00000000),
+                    E(0x0201, 0x1074, 0x00000000),
+                    E(0x0201, 0x1078, rows << 16 | 1),
+                    E(0x0201, 0x107c, tile_k),
+                    E(0x0201, 0x1080, 0x00000000),
+                    E(0x0201, 0x1084, 0x00000000),
+                    E(0x0201, InputAddressReg, uint32_t(input)),
+                    E(0x0201, 0x108c, 0x000f400f),
+                    E(0x0201, 0x1090, 4 * rows),
+                    E(0x0201, 0x1094, rows),
+                    E(0x0201, 0x1098, rows),
+                    E(0x0201, 0x1100, 0x00000000),
+                    E(0x0201, 0x1104, 0x00000000),
+                    E(0x0201, WeightAddressReg, 0),
+                    E(0x0201, 0x1140, 0x00000000),
+                    E(0x0201, 0x1144, 0x00000000),
+                    E(0x0201, 0x118c, (rows - 1) << 16 | (rows - 1)),
+                    E(0x0801, 0x3018, 0x00000001),
+                    E(0x0801, 0x301c, rows - 1),
+                    E(0x0801, 0x3020, tile_n - 1),
+                    E(0x0801, 0x3024, 0x00000000),
+                    E(0x1001, 0x400c, 0x000001e4),
+                    E(0x1001, 0x4010, 0x80000000),
+                    E(0x1001, 0x4014, 0x00000000),
+                    E(0x1001, OutputAddressReg, uint32_t(output)),
+                    E(0x1001, 0x401c, rows),
+                    E(0x1001, 0x4020, rows - 1),
+                    E(0x1001, 0x4024, 0x00000000),
+                    E(0x1001, 0x4028, 0x00000000),
+                    E(0x1001, 0x402c, tile_n - 1),
+                    E(0x1001, 0x4030, (tile_n - 1) << 16 | 3),
+                    E(0x1001, 0x4034, rows - 1),
+                    E(0x1001, 0x4038, 0x00020040),
+                    E(0x1001, 0x403c, 0x00000000),
+                    E(0x1001, 0x4040, 0x00000000),
+                    E(0x1001, 0x4044, 0x00000000),
+                    E(0x1001, 0x4048, 0x80000000),
+                    E(0x1001, 0x404c, 0x7fffffff),
+                    E(0x1001, 0x4050, 0x0000036e),
+                    E(0x1001, 0x4054, 0x80000000),
+                    E(0x1001, 0x4058, 0x80000000),
+                    E(0x1001, 0x405c, 0x7fffffff),
+                    E(0x1001, 0x4060, 0x00000013),
+                    E(0x1001, 0x4064, 0x00000000),
+                    E(0x1001, 0x4068, 0x00000000),
+                    E(0x1001, 0x406c, 0x80000000),
+                    E(0x1001, 0x4070, 0x7fffffff),
+                    E(0x1001, 0x4074, 0x80000000),
+                    E(0x1001, 0x4078, 0x7fffffff),
+                    E(0x1001, 0x407c, 0x010041c1),
+                    E(0x1001, 0x4080, 0x00000000),
+                    E(0x1001, 0x4084, 0x00000001),
+                    E(0x1001, 0x4088, 0x80000000),
+                    E(0x1001, 0x408c, 0x7fffffff),
+                    E(0x1001, 0x4090, 0x00000000),
+                    E(0x1001, 0x4094, 0x00000000),
+                    E(0x1001, 0x4098, 0x00000000),
+                    E(0x1001, 0x409c, 0x00000000),
+                    E(0x1001, 0x40a0, 0x00000000),
+                    E(0x1001, 0x40a4, 0x80000000),
+                    E(0x1001, 0x40a8, 0x7fffffff),
+                    E(0x1001, 0x40ac, 0x00000000),
+                    E(0x1001, 0x40b0, 0x00000001),
+                    E(0x1001, 0x40b4, 0x00000000),
+                    E(0x1001, 0x40b8, 4 * rows),
+                    E(0x1001, 0x40bc, 0x00000000),
+                    E(0x1001, 0x40c0, 0x04440102),
+                    E(0x1001, 0x40c8, 0x00000000),
+                    E(0x1001, 0x40cc, 0x00000000),
+                    E(0x1001, 0x4100, 0x00000000),
+                    E(0x1001, 0x4104, 0x00000000),
+                    E(0x1001, 0x4108, 0x00000000),
+                    E(0x1001, 0x410c, 0x00000000),
+                    E(0x1001, 0x4110, 0x00000000),
+                    E(0x1001, 0x4114, 0x00000000),
+                    E(0x1001, 0x4118, 0x00000000),
+                    E(0x1001, 0x411c, 0x00000000),
+                    E(0x1001, 0x4120, 0x00000000),
+                    E(0x1001, 0x4124, 0x00000000),
+                    E(0x1001, 0x4128, 0x00000000),
+                    E(0x1001, 0x412c, 0x00000000),
+                    E(0x0401, 0x8028, 0x0000000c),
+                    E(0x0401, 0x802c, 0xffffffff),
+                };
+                static_assert(std::size(full) == StreamFullWords);
+                std::copy(std::begin(full), std::end(full), body);
+                task.weight_word = task.word + size_t(std::find_if(std::begin(full), std::end(full),
+                    [](uint64_t word) { return uint16_t(word) == WeightAddressReg; }) - full);
+            } else {
+                // The units keep the tile setup of the task before; only the
+                // enables, the input geometry, the addresses and the output
+                // cube are sent again.
+                size_t at = 0;
+                body[at++] = E(0x0201, 0x1004, 0x0000000e);
+                body[at++] = E(0x0801, 0x3004, 0x0000000e);
+                body[at++] = E(0x0201, 0x1038, StreamReuseFlag);
+                body[at++] = E(0x1001, 0x4004, 0x0000000e);
+                // The first patched task of a submit sends the 0x1038 flag twice.
+                if (task.words != StreamPatchWords) body[at++] = E(0x0201, 0x1038, StreamReuseFlag);
+                body[at++] = E(0x0201, 0x1078, rows << 16 | 1);
+                body[at++] = E(0x0201, 0x107c, tile_k);
+                body[at++] = E(0x0201, InputAddressReg, uint32_t(input));
+                task.weight_word = task.word + at;
+                body[at++] = E(0x0201, WeightAddressReg, 0);
+                body[at++] = E(0x1001, OutputAddressReg, uint32_t(output));
+                body[at++] = E(0x1001, 0x4030, (tile_n - 1) << 16 | 3);
+                body[at++] = E(0x1001, 0x4034, rows - 1);
+                body[at++] = E(0x0401, 0x8028, 0x0000000c);
+                body[at++] = E(0x0401, 0x802c, 0xffffffff);
+                if (at != task.words) return RK_NPU_ERR_PARAM;
+            }
+            uint64_t* tail = body + task.words;
+            const bool has_next = i + 1 < last;
+            const StreamPlan::Task& following = plan.tasks[i + 1];
+            tail[0] = has_next ? E(T_PC_REG, R_PC_BASE_ADDRESS,
+                                   uint32_t(buffers.commands.dma_addr + following.word * sizeof(uint64_t))) :
+                                 E(T_NOP, 0, 0);
+            tail[1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS,
+                        has_next ? uint32_t((following.words + 1) / 2 + 1) : 0);
+            tail[2] = E(T_VERSION, 0, 0);
+            tail[3] = E(T_PC, R_OPERATION_ENABLE, 0x0000000d);
+        }
+    }
+    scratch.ready = true;
+    return RK_NPU_OK;
+}
+
+int sync_offset(rk_npu_ctx* ctx, const rk_npu_mem& memory, size_t offset, size_t bytes,
+                rk_npu_sync_dir direction) {
+    rk_npu_mem view{};
+    const int result = rk_npu_mem_view(&memory, offset, bytes, &view);
+    return result == RK_NPU_OK ? rk_npu_mem_sync(ctx, &view, direction) : result;
+}
+
+/* Stages `real` quantized rows in the input layout of the tile program,
+ * (K/16, rows, 16); rows up to `rows` stay zero. */
+void stream_stage_a(uint8_t* slot, size_t rows, size_t real, size_t k_pad,
+                    const int8_t* codes, size_t K) {
+    for (size_t block = 0; block < k_pad / 16; ++block)
+        std::fill(slot + block * rows * 16 + real * 16, slot + (block + 1) * rows * 16, 0);
+    if (rows == 1) {
+        std::memcpy(slot, codes, K);
+        std::fill(slot + K, slot + k_pad, 0);
+        return;
+    }
+#if !defined(__aarch64__)
+    for (size_t row = 0; row < real; ++row) {
+        uint8_t* target = slot + row * 16;
+        for (size_t block = 0; block < k_pad / 16; ++block, target += rows * 16) {
+            const size_t k = block * 16;
+            const size_t count = k < K ? std::min<size_t>(16, K - k) : 0;
+            std::memcpy(target, codes + row * K + k, count);
+            std::fill(target + count, target + 16, 0);
+        }
+    }
+}
+#else
+    for (size_t row = 0; row < real; ++row) {
+        const int8_t* source = codes + row * K;
+        uint8_t* target = slot + row * 16;
+        size_t block = 0;
+        for (; block + 16 <= k_pad / 16; block += 16) {
+            __builtin_prefetch(target + 512, 1, 3);
+            for (size_t i = 0; i < 16; ++i, target += rows * 16)
+                std::memcpy(target, source + (block + i) * 16, 16);
+        }
+        for (; block < k_pad / 16; ++block, target += rows * 16) {
+            const size_t k = block * 16;
+            if (k + 16 <= K) {
+                std::memcpy(target, source + k, 16);
+                continue;
+            }
+            const size_t count = k < K ? K - k : 0;
+            std::memcpy(target, source + k, count);
+            std::fill(target + count, target + 16, 0);
+        }
+    }
+}
+#endif
+
+int stream_submit(StreamScratch& scratch, size_t first, size_t last) {
+    const StreamPlan& plan = scratch.plan;
+    TileBuffers& buffers = scratch.buffers;
+    auto* descriptors = static_cast<rknpu_task*>(buffers.task.vaddr);
+    for (size_t i = first; i < last; ++i) {
+        auto& descriptor = descriptors[i - first];
+        descriptor = {};
+        descriptor.regcmd_addr = buffers.commands.dma_addr + plan.tasks[i].word * sizeof(uint64_t);
+        descriptor.regcfg_amount = uint32_t(plan.tasks[i].words);
+        descriptor.int_mask = 0x300;  // DPU completion
+        descriptor.int_clear = 0x1ffff;
+        descriptor.enable_mask = 0x0000000d;
+    }
+    const StreamPlan::Task& lead = plan.tasks[first];
+    int rc = sync_offset(buffers.ctx, buffers.a, plan.part_offset[lead.part],
+                         lead.rows * plan.k_pad, RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+    // The weight address of every task is written before each call.
+    rc = sync_prefix(buffers.ctx, buffers.commands, plan.command_words * sizeof(uint64_t),
+                     RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+    rc = rknpu2_matmul_open::detail::do_submit(buffers.ctx->fd, buffers.task.obj_addr,
+                                               int(last - first), 0, 6000, true);
+    if (rc != RK_NPU_OK) return rc;
+    const StreamPlan::Task& tail = plan.tasks[last - 1];
+    return sync_offset(buffers.ctx, buffers.c, lead.output,
+                       tail.output + tail.output_bytes - lead.output, RK_NPU_SYNC_FROM_DEVICE);
+}
+
+/* A matrix in the native layout of the tile program: one buffer of
+ * n_pad * k_pad bytes holding every K segment as (N/16, K/32, 16, 32). */
+rk_npu_rk3562_quant_b* stream_b_create(rk_npu_iommu_domain* domain, int N, int K,
+                                       int weight_bits) {
+    const StreamPlan plan = make_stream_plan(1, size_t(N), size_t(K));
+    const size_t bytes = plan.n_pad * plan.k_pad;
+    if (bytes > UINT32_MAX) return nullptr;
+    auto* p = new (std::nothrow) PackedBImpl(domain);
+    if (!p) return nullptr;
+    p->N = N;
+    p->K = K;
+    p->precision = TilePrecision::INT8;
+    p->weight_bits = weight_bits;
+    p->stream = true;
+    p->tile_k = plan.k_pad;
+    p->tile_n = std::min(plan.n_pad, StreamTileN);
+    p->n_tiles = plan.chunks;
+    p->k_tiles = plan.segments.size();
+    p->segments.resize(1, rk_npu_mem{});
+    if (rk_npu_mem_alloc(domain, bytes, WideDataFlags, &p->segments[0]) != RK_NPU_OK) {
+        delete p;
+        return nullptr;
+    }
+    auto* handle = new (std::nothrow) rk_npu_rk3562_quant_b{};
+    if (!handle) {
+        delete p;
+        return nullptr;
+    }
+    handle->impl = p;
+    return handle;
+}
+
+/* Packs [K][N] codes into the native layout; padded columns and K rows stay
+ * zero, so they add nothing to the accumulators. */
+int stream_b_upload(PackedBImpl* p, const int8_t* b) {
+    auto* out = static_cast<int8_t*>(p->segments[0].vaddr);
+    std::fill_n(out, p->segments[0].size, int8_t(0));
+    const size_t N = size_t(p->N), K = size_t(p->K), n_pad = k_align_up(N, 16);
+    for (size_t k = 0; k < K; k += StreamSegmentK) {
+        const size_t tile_k = k_align_up(std::min(StreamSegmentK, K - k), 64);
+        const size_t blocks = tile_k / 32;
+        int8_t* segment = out + k * n_pad;
+        for (size_t n = 0; n < N; n += 16) {
+            const size_t columns = std::min<size_t>(16, N - n);
+            for (size_t block = 0; block * 32 < K - k; ++block) {
+                const size_t rows = std::min<size_t>(32, K - k - block * 32);
+                int8_t* tile = segment + (n / 16 * blocks + block) * 512;
+                for (size_t i = 0; i < rows; ++i) {
+                    const int8_t* source = b + (k + block * 32 + i) * N + n;
+                    for (size_t column = 0; column < columns; ++column)
+                        tile[column * 32 + i] = source[column];
+                }
+            }
+        }
+    }
+    const int rc = rk_npu_mem_sync(p->domain->ctx, &p->segments[0], RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+    p->uploaded = true;
+    return RK_NPU_OK;
+}
+
+}  // namespace
+
+template <typename Output, typename Epilogue>
+int run_stream_gemm(rk_npu_iommu_domain* domain, const PackedBImpl* p, int M, int N, int K,
+                    const int8_t* codes, Output* c, Epilogue epilogue) {
+    StreamScratch& scratch = stream_scratch(domain, size_t(M), size_t(N), size_t(K));
+    if (!scratch.ready) {
+        const int prepared = stream_prepare(domain, scratch);
+        if (prepared != RK_NPU_OK) {
+            scratch.owner = nullptr;
+            return prepared;
+        }
+    }
+    StreamPlan& plan = scratch.plan;
+    TileBuffers& buffers = scratch.buffers;
+    const uint64_t weights = p->segments[0].dma_addr;
+    auto* words = static_cast<uint64_t*>(buffers.commands.vaddr);
+    for (const StreamPlan::Task& task : plan.tasks)
+        words[task.weight_word] = E(0x0201, WeightAddressReg, uint32_t(weights + task.weight));
+    auto* input = static_cast<uint8_t*>(buffers.a.vaddr);
+    size_t row = 0;
+    for (size_t part = 0; part < plan.part_rows.size(); ++part) {
+        stream_stage_a(input + plan.part_offset[part], plan.part_rows[part], plan.part_real[part],
+                       plan.k_pad, codes + row * size_t(K), size_t(K));
+        row += plan.part_real[part];
+    }
+    for (size_t chain = 0; chain < plan.chain_start.size(); ++chain) {
+        const size_t first = plan.chain_start[chain];
+        const size_t last = chain + 1 < plan.chain_start.size() ? plan.chain_start[chain + 1] :
+                           plan.tasks.size();
+        const int rc = stream_submit(scratch, first, last);
+        if (rc != RK_NPU_OK) return rc;
+    }
+
+    // Every task wrote int32 accumulators in (tile_n/4, rows, 4) order, the K
+    // segments of a tile back to back: element (n, row) of a tile sits at
+    // n / 4 * rows * 4 + row * 4 + n % 4.
+    const auto* outputs = static_cast<const int32_t*>(buffers.c.vaddr);
+    const size_t segments = plan.segments.size();
+    const auto accumulate = [&](const int32_t* const* base, size_t rows, size_t n, size_t row) {
+        const size_t index = n / 4 * rows * 4 + row * 4 + n % 4;
+        uint32_t sum = uint32_t(base[0][index]);
+        for (size_t s = 1; s < segments; ++s) sum += uint32_t(base[s][index]);
+        return sum;
+    };
+    size_t task = 0, first_row = 0, part = 0;
+    for (const size_t rows : plan.part_rows) {
+        const size_t real = plan.part_real[part];
+        ++part;
+        for (size_t chunk = 0; chunk < plan.chunks; ++chunk, task += segments) {
+            const StreamPlan::Task& lead = plan.tasks[task];
+            const size_t n0 = chunk * StreamTileN;
+            const size_t cols = std::min(lead.tile_n, size_t(N) - n0);
+            const size_t live = std::min(rows, real);
+            const int32_t* base[16];
+            const bool direct = segments <= 16;
+            for (size_t s = 0; direct && s < segments; ++s)
+                base[s] = outputs + plan.tasks[task + s].output / sizeof(int32_t);
+            bool done = false;
+            if constexpr (std::is_same_v<Epilogue, QuantEpilogue<float>>) {
+                if (direct && epilogue.ld == size_t(N)) {
+                    done = true;
+                    const float* col_scale = epilogue.col_scale + n0;
+#if defined(__aarch64__)
+                    // The accumulators come straight from memory the NPU just
+                    // wrote and the core has no data prefetcher, so every line
+                    // is requested ahead: sixteen at a time, 2 KiB early.
+                    const auto pull = [&](const int32_t* address) {
+                        for (size_t line = 0; line < 16; ++line)
+                            __builtin_prefetch(address + line * 16);
+                    };
+                    if (rows == 1) {
+                        float* dst = c + first_row * size_t(N) + n0;
+                        const float32x4_t row_scale = vdupq_n_f32(epilogue.row_scale[first_row]);
+                        size_t col = 0;
+                        for (; col + 16 <= cols; col += 16) {
+                            if ((col & 255) == 0)
+                                for (size_t s = 0; s < segments; ++s) pull(base[s] + col + 512);
+                            int32x4_t sum[4];
+                            for (size_t g = 0; g < 4; ++g) sum[g] = vld1q_s32(base[0] + col + g * 4);
+                            for (size_t s = 1; s < segments; ++s)
+                                for (size_t g = 0; g < 4; ++g)
+                                    sum[g] = vaddq_s32(sum[g], vld1q_s32(base[s] + col + g * 4));
+                            for (size_t g = 0; g < 4; ++g) {
+                                const float32x4_t value = vmulq_f32(vcvtq_f32_s32(sum[g]), row_scale);
+                                vst1q_f32(dst + col + g * 4,
+                                          vmulq_f32(value, vld1q_f32(col_scale + col + g * 4)));
+                            }
+                        }
+                        for (; col + 4 <= cols; col += 4) {
+                            int32x4_t sum = vld1q_s32(base[0] + col);
+                            for (size_t s = 1; s < segments; ++s)
+                                sum = vaddq_s32(sum, vld1q_s32(base[s] + col));
+                            const float32x4_t value = vmulq_f32(vcvtq_f32_s32(sum), row_scale);
+                            vst1q_f32(dst + col, vmulq_f32(value, vld1q_f32(col_scale + col)));
+                        }
+                        for (; col < cols; ++col)
+                            dst[col] = QuantEpilogue<float>::scale(accumulate(base, rows, col, 0),
+                                epilogue.row_scale[first_row], col_scale[col]);
+                    } else if (rows * cols * sizeof(float) <= 192 * 1024) {
+                        // The output stays in the L2 cache, so every row of a
+                        // column group can be written at once.
+                        const size_t groups = cols / 4, stride = rows * 4;
+                        for (size_t col = 0; col < groups; ++col) {
+                            if ((col & 15) == 0)
+                                for (size_t g = col + 16; g < std::min(col + 32, groups); ++g)
+                                    for (size_t s = 0; s < segments; ++s)
+                                        __builtin_prefetch(base[s] + g * stride);
+                            const float32x4_t columns = vld1q_f32(col_scale + col * 4);
+                            size_t row = 0;
+                            for (; row + 4 <= rows; row += 4) {
+                                const size_t offset = col * stride + row * 4;
+                                int32x4x4_t sum = vld1q_s32_x4(base[0] + offset);
+                                for (size_t s = 1; s < segments; ++s) {
+                                    const int32x4x4_t more = vld1q_s32_x4(base[s] + offset);
+                                    sum.val[0] = vaddq_s32(sum.val[0], more.val[0]);
+                                    sum.val[1] = vaddq_s32(sum.val[1], more.val[1]);
+                                    sum.val[2] = vaddq_s32(sum.val[2], more.val[2]);
+                                    sum.val[3] = vaddq_s32(sum.val[3], more.val[3]);
+                                }
+                                for (size_t i = 0; i < 4 && row + i < live; ++i) {
+                                    const float32x4_t value = vmulq_f32(vcvtq_f32_s32(sum.val[i]),
+                                        vdupq_n_f32(epilogue.row_scale[first_row + row + i]));
+                                    vst1q_f32(c + (first_row + row + i) * size_t(N) + n0 + col * 4,
+                                              vmulq_f32(value, columns));
+                                }
+                            }
+                            for (; row < live; ++row) {
+                                int32x4_t sum = vld1q_s32(base[0] + col * stride + row * 4);
+                                for (size_t s = 1; s < segments; ++s)
+                                    sum = vaddq_s32(sum, vld1q_s32(base[s] + col * stride + row * 4));
+                                const float32x4_t value = vmulq_f32(vcvtq_f32_s32(sum),
+                                    vdupq_n_f32(epilogue.row_scale[first_row + row]));
+                                vst1q_f32(c + (first_row + row) * size_t(N) + n0 + col * 4,
+                                          vmulq_f32(value, columns));
+                            }
+                        }
+                    } else {
+                        // Four rows at a time: an accumulator line holds exactly
+                        // those rows of one column group, and every four groups
+                        // complete an output line of each row.
+                        const size_t groups = cols / 4, stride = rows * 4;
+                        for (size_t first = 0; first + 4 <= rows && first < live; first += 4) {
+                            float* line[4];
+                            for (size_t i = 0; i < 4; ++i)
+                                line[i] = c + (first_row + first + i) * size_t(N) + n0;
+                            for (size_t col = 0; col < groups; ++col) {
+                                if ((col & 15) == 0)
+                                    for (size_t g = col + 16; g < std::min(col + 32, groups); ++g)
+                                        for (size_t s = 0; s < segments; ++s)
+                                            __builtin_prefetch(base[s] + g * stride + first * 4);
+                                const size_t offset = col * stride + first * 4;
+                                int32x4x4_t sum = vld1q_s32_x4(base[0] + offset);
+                                for (size_t s = 1; s < segments; ++s) {
+                                    const int32x4x4_t more = vld1q_s32_x4(base[s] + offset);
+                                    sum.val[0] = vaddq_s32(sum.val[0], more.val[0]);
+                                    sum.val[1] = vaddq_s32(sum.val[1], more.val[1]);
+                                    sum.val[2] = vaddq_s32(sum.val[2], more.val[2]);
+                                    sum.val[3] = vaddq_s32(sum.val[3], more.val[3]);
+                                }
+                                const float32x4_t columns = vld1q_f32(col_scale + col * 4);
+                                for (size_t i = 0; i < 4 && first + i < live; ++i) {
+                                    const float32x4_t value = vmulq_f32(vcvtq_f32_s32(sum.val[i]),
+                                        vdupq_n_f32(epilogue.row_scale[first_row + first + i]));
+                                    vst1q_f32(line[i] + col * 4, vmulq_f32(value, columns));
+                                }
+                            }
+                        }
+                    }
+                    // Leftover columns, element by element.
+                    for (size_t n = cols & ~size_t(3); n < cols; ++n)
+                        for (size_t row = 0; row < live; ++row)
+                            c[(first_row + row) * size_t(N) + n0 + n] =
+                                QuantEpilogue<float>::scale(accumulate(base, rows, n, row),
+                                    epilogue.row_scale[first_row + row], col_scale[n]);
+#else
+                    for (size_t row = 0; row < live; ++row) {
+                        float* dst = c + (first_row + row) * size_t(N) + n0;
+                        for (size_t n = 0; n < cols; ++n)
+                            dst[n] = QuantEpilogue<float>::scale(accumulate(base, rows, n, row),
+                                epilogue.row_scale[first_row + row], col_scale[n]);
+                    }
+#endif
+                }
+            }
+            if (done) continue;
+            for (size_t row = 0; row < live; ++row) {
+                Output* dst = c + (first_row + row) * size_t(N) + n0;
+                for (size_t n = 0; n < cols; ++n) {
+                    uint32_t sum = 0;
+                    if (direct) {
+                        sum = accumulate(base, rows, n, row);
+                    } else {
+                        // More than 16 K segments have no prefetched bases.
+                        const size_t index = n / 4 * rows * 4 + row * 4 + n % 4;
+                        for (size_t s = 0; s < segments; ++s)
+                            sum += uint32_t(outputs[plan.tasks[task + s].output / sizeof(int32_t) + index]);
+                    }
+                    dst[n] = epilogue(sum, (first_row + row) * size_t(N) + n0 + n, n0 + n);
+                }
+            }
+        }
+        first_row += real;
+    }
+    return RK_NPU_OK;
+}
 
 extern "C" int rk_npu_rk3562_i8i8i32(
     rk_npu_iommu_domain* domain, int M, int N, int K,
@@ -1609,13 +2516,52 @@ extern "C" int rk_npu_rk3562_packed_b_upload(
     return packed_b_upload_impl(p, b);
 }
 
+/* Pick the weight tile of a resident matrix.  A decode step reads every weight
+ * once and each task costs about 3 us on top of its bytes (0.17 us per KiB,
+ * measured on RK3562 at 1 GHz), so the model below rates a tiling by its
+ * padded weight and task count.  Ties go to the tiling that leaves more rows
+ * for a prefill tile, then to the longer K tile.  A given tile_n or tile_k is
+ * kept and only the other one is chosen. */
+void quant_auto_tiles(size_t N, size_t K, size_t& tile_n, size_t& tile_k) {
+    const size_t min_rows = 32;                 // prefill rows a tile must leave room for
+    size_t best_n = 0, best_k = 0, best_rows = 0;
+    double best_cost = 0;
+    for (size_t kt = 64; (min_rows + 16) * kt <= QuantTileBytes; kt += 64) {
+        if (tile_k && kt != tile_k) continue;
+        const size_t room = QuantTileBytes / kt > min_rows + 16 ? QuantTileBytes / kt - min_rows : 0;
+        const size_t max_n = std::min<size_t>(512, room / 16 * 16);
+        for (size_t tn = 16; tn <= max_n; tn += 16) {
+            if (tile_n && tn != tile_n) continue;
+            const double tasks = double((K + kt - 1) / kt) * double((N + tn - 1) / tn);
+            const double cost = tasks * (3.0 + 0.17 * double(tn) * double(kt) / 1024);
+            const size_t rows = std::min<size_t>(TileM, (QuantTileBytes / kt - tn) / 16 * 16);
+            if (!best_k || cost < best_cost - 1e-9 ||
+                (std::abs(cost - best_cost) <= 1e-9 &&
+                 (rows > best_rows || (rows == best_rows && kt > best_k)))) {
+                best_cost = cost;
+                best_n = tn;
+                best_k = kt;
+                best_rows = rows;
+            }
+        }
+    }
+    tile_n = best_n;
+    tile_k = best_k;
+}
+
 extern "C" rk_npu_rk3562_quant_b* rk_npu_rk3562_quant_b_create(
     rk_npu_iommu_domain* domain, int N, int K, int weight_bits, int k_tile, int tile_n) {
     if ((weight_bits != 4 && weight_bits != 8) || N <= 0 || K <= 0) return nullptr;
-    const size_t tn = tile_n ? size_t(tile_n) : TileN;
-    if (tn < 16 || tn > 256 || tn % 16 != 0) return nullptr;
-    const size_t tk = resolve_k_tile(K, k_tile, 0, TilePrecision::INT8, TileM, tn);
-    if (!tk) return nullptr;
+    size_t tn = tile_n ? size_t(tile_n) : 0;
+    if (tile_n && (tn < 16 || tn > 256 || tn % 16 != 0)) return nullptr;
+    if (k_tile < 0) return nullptr;
+    size_t tk = k_tile ? size_t(k_tile) : 0;
+    if (tk && tk % 64 != 0) return nullptr;
+    // Without an explicit tile the weights take the native layout.
+    if (!tk && !tn) return stream_b_create(domain, N, K, weight_bits);
+    if (!tk || !tn) quant_auto_tiles(size_t(N), size_t(K), tn, tk);
+    // The tile leaves room for a 16-row prefill tile next to the N tile.
+    if (!tk || (16 + tn) * tk > QuantTileBytes) return nullptr;
     auto* created = packed_b_create_impl(domain, N, K, tk, tn, 512 * 1024,
                                          TilePrecision::INT8, weight_bits);
     if (!created) return nullptr;
@@ -1635,6 +2581,7 @@ extern "C" int rk_npu_rk3562_quant_b_upload(
         !std::all_of(b, b + size_t(p->K) * p->N,
                      [](int8_t code) { return code >= -8 && code <= 7; }))
         return RK_NPU_ERR_PARAM;
+    if (p->stream) return stream_b_upload(p, b);
     return packed_b_upload_impl(p, b);
 }
 
@@ -2403,6 +3350,46 @@ bool i4_codes(const int8_t* data, size_t count) {
     return std::all_of(data, data + count, [](int8_t code) { return code >= -8 && code <= 7; });
 }
 
+/* Every column scale must be finite and positive.  The scan also pulls the
+ * scales into the cache ahead of the epilogue, which reads them once more after
+ * the NPU is done: a cold line there costs a DDR latency each. */
+bool scales_valid(const float* scales, int N) {
+    int bad = 0;
+    for (int n = 0; n < N; ++n) {
+        if (n + 256 < N) __builtin_prefetch(scales + n + 256);
+        const float scale = scales[n];
+        bad += !(scale > 0.0f && scale <= std::numeric_limits<float>::max());
+    }
+    return bad == 0;
+}
+
+#if defined(__aarch64__)
+// Largest |value| of a float row, and whether every value is finite.  FMAX
+// returns the larger operand, so the order of the reduction cannot change
+// the result; NaN and +-Inf fail the `<= FLT_MAX` test.
+bool row_max_abs_f32(const float* a, int K, float& max_abs) {
+    float32x4_t high = vdupq_n_f32(0.0f);
+    const float32x4_t finite = vdupq_n_f32(std::numeric_limits<float>::max());
+    uint32x4_t bad = vdupq_n_u32(0);
+    int k = 0;
+    for (; k + 16 <= K; k += 16) {
+        for (int part = 0; part < 4; ++part) {
+            const float32x4_t magnitude = vabsq_f32(vld1q_f32(a + k + part * 4));
+            high = vmaxq_f32(high, magnitude);
+            bad = vorrq_u32(bad, vmvnq_u32(vcleq_f32(magnitude, finite)));
+        }
+    }
+    max_abs = vmaxvq_f32(high);
+    if (vmaxvq_u32(bad)) return false;
+    for (; k < K; ++k) {
+        const float magnitude = std::abs(a[k]);
+        max_abs = std::max(max_abs, magnitude);
+        if (!(magnitude < INFINITY)) return false;
+    }
+    return true;
+}
+#endif
+
 template <typename Input>
 float activation_value(Input input) {
     if constexpr (std::is_same_v<Input, uint16_t>)
@@ -2418,15 +3405,8 @@ int run_quant_codes(rk_npu_iommu_domain* domain, int M, int N, int K,
                     const BSource* resident_b, size_t k_tile_override,
                     size_t tile_m, size_t tile_n) {
     return run_gemm<int8_t, uint32_t>(domain, M, N, K, 1, codes,
-        resident_b ? nullptr : b, c,
-        [row_scale, scales_b, N](uint32_t bits, size_t index, size_t col) -> Output {
-            const float value =
-                (float(signed_accumulator(bits)) * row_scale[index / N]) * scales_b[col];
-            if constexpr (std::is_same_v<Output, uint16_t>)
-                return rknpu2_matmul_open::bits::float_to_half(value);
-            else
-                return value;
-        }, TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, scratch, false, nullptr,
+        resident_b ? nullptr : b, c, QuantEpilogue<Output>{row_scale, scales_b, size_t(N)},
+        TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, scratch, false, nullptr,
         resident_b, k_tile_override, tile_m, tile_n);
 }
 
@@ -2435,7 +3415,8 @@ int run_quant(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
               const Input* a, const int8_t* b, const float* scales_a,
               const float* scales_b, Output* c, bool nearest_even = false,
               TileBuffers* scratch = nullptr, const BSource* resident_b = nullptr,
-              size_t k_tile_override = 0, size_t tile_m = 0, size_t tile_n = TileN) {
+              size_t k_tile_override = 0, size_t tile_m = 0, size_t tile_n = TileN,
+              bool scales_checked = false) {
     if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || (!b && !resident_b) || !scales_b || !c ||
         (weight_bits != 4 && weight_bits != 8) ||
         uint64_t(M) * K > PTRDIFF_MAX / sizeof(*a) || uint64_t(K) * N > PTRDIFF_MAX ||
@@ -2444,18 +3425,33 @@ int run_quant(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
     if (tile_m == 0) tile_m = quant_tile_m(M);
     if (weight_bits == 4 && !resident_b && !i4_codes(b, size_t(K) * N)) return RK_NPU_ERR_PARAM;
-    for (int n = 0; n < N; ++n)
-        if (!std::isfinite(scales_b[n]) || !(scales_b[n] > 0)) return RK_NPU_ERR_PARAM;
+    // A resident handle checks its column scales once (see quant_handle).
+    if (!scales_checked && !scales_valid(scales_b, N)) return RK_NPU_ERR_PARAM;
 
-    std::vector<int8_t> codes(size_t(M) * K);
-    std::vector<float> row_scale(M);
+    // Reused between calls: a fresh allocation would fault in its pages each time.
+    static thread_local std::vector<int8_t> codes;
+    static thread_local std::vector<float> row_scale;
+    if (codes.size() < size_t(M) * K) codes.resize(size_t(M) * K);
+    if (row_scale.size() < size_t(M)) row_scale.resize(size_t(M));
     for (int m = 0; m < M; ++m) {
         float max_abs = 0;
-        for (int k = 0; k < K; ++k) {
-            const float value = activation_value(a[size_t(m) * K + k]);
-            if (!std::isfinite(value)) return RK_NPU_ERR_PARAM;
-            max_abs = std::max(max_abs, std::abs(value));
+        bool finite = false;
+#if defined(__aarch64__)
+        if constexpr (std::is_same_v<Input, float>)
+            finite = row_max_abs_f32(a + size_t(m) * K, K, max_abs);
+        else
+#endif
+        {
+            int nonfinite = 0;
+            for (int k = 0; k < K; ++k) {
+                const float value = activation_value(a[size_t(m) * K + k]);
+                const float magnitude = std::abs(value);
+                max_abs = std::max(max_abs, magnitude);
+                nonfinite += !(magnitude < INFINITY);   // false for NaN and +-Inf
+            }
+            finite = nonfinite == 0;
         }
+        if (!finite) return RK_NPU_ERR_PARAM;
         const float scale = scales_a ? scales_a[m] :
             (max_abs == 0 ? 1.0f : std::max(max_abs / 127.0f, std::numeric_limits<float>::min()));
         if (!std::isfinite(scale) || !(scale > 0)) return RK_NPU_ERR_PARAM;
@@ -2484,12 +3480,16 @@ int run_quant(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
             }
     } else {
         // Use the same symmetric INT8 packing as the typed RK3588 W8A8 path.
-        if constexpr (std::is_same_v<Input, uint16_t>)
-            rknpu2_matmul_open::cpu::i8_pack_a_f16_quant_normal_strided(M, K, K, a, K,
-                                                                     row_scale.data(), codes.data());
-        else
-            rknpu2_matmul_open::cpu::i8_pack_a_f32_quant_normal_strided(M, K, K, a, K,
-                                                                     row_scale.data(), codes.data());
+        // Row by row where a thread team would cost more than the packing.
+        const int step = uint64_t(M) * K < (1u << 16) ? 1 : M;
+        for (int m = 0; m < M; m += step) {
+            if constexpr (std::is_same_v<Input, uint16_t>)
+                rknpu2_matmul_open::cpu::i8_pack_a_f16_quant_normal_strided(step, K, K, a + size_t(m) * K, K,
+                                                                     row_scale.data() + m, codes.data() + size_t(m) * K);
+            else
+                rknpu2_matmul_open::cpu::i8_pack_a_f32_quant_normal_strided(step, K, K, a + size_t(m) * K, K,
+                                                                     row_scale.data() + m, codes.data() + size_t(m) * K);
+        }
     }
 
     return run_quant_codes<Output>(domain, M, N, K, codes.data(), b, row_scale.data(),
@@ -2535,18 +3535,17 @@ const PackedBImpl* quant_handle(const rk_npu_rk3562_quant_b* packed_b, int N, in
     const auto* p = static_cast<const PackedBImpl*>(packed_b->impl);
     if (!p->uploaded || p->precision != TilePrecision::INT8 || p->N != N || p->K != K ||
         p->weight_bits != weight_bits || p->segments.empty() ||
-        p->tiles_per_segment == 0 || p->tile_bytes == 0)
+        (!p->stream && (p->tiles_per_segment == 0 || p->tile_bytes == 0)))
         return nullptr;
     return p;
 }
 
 BSource quant_source(const PackedBImpl* p) {
     return BSource{p->segments.data(), p->segments.size(), p->tiles_per_segment,
-                   p->tile_bytes, p->k_tiles};
+                   p->tile_bytes, p->k_tiles, p->stream ? p : nullptr};
 }
 
-/* Reuse one scratch chain per resident-weight handle.  The tile geometry only
- * changes when the caller changes M or the handle's tile_n. */
+/* Reuse a caller's scratch chain until its tile geometry changes. */
 TileBuffers* ensure_scratch(TileBuffers* scratch, size_t tile_m, size_t tile_n,
                             size_t tile_k) {
     if (scratch->commands.handle &&
@@ -2556,8 +3555,58 @@ TileBuffers* ensure_scratch(TileBuffers* scratch, size_t tile_m, size_t tile_n,
     return scratch;
 }
 
+/* One chain workspace per tile geometry and thread, shared by every handle.
+ * Calls are serialized on their thread and a model needs a handful of
+ * geometries (one per layer shape, for decode and for prefill), so a switch
+ * between decode and prefill re-prepares a few chains instead of the scratch
+ * of all of its handles.  The entries live as long as the thread: nothing
+ * frees them once the NPU context is closed. */
+struct ScratchEntry {
+    TileBuffers buffers{nullptr};
+    const rk_npu_iommu_domain* owner = nullptr;
+    size_t tile_m = 0, tile_n = 0, tile_k = 0;
+    TilePrecision precision = TilePrecision::INT8;
+    uint64_t used = 0;
+};
+
+TileBuffers* shared_scratch(rk_npu_iommu_domain* domain, size_t tile_m, size_t tile_n,
+                            size_t tile_k, TilePrecision precision) {
+    static thread_local ScratchEntry* const cache = new ScratchEntry[12];
+    uint64_t clock = 0;
+    for (int i = 0; i < 12; ++i) clock = std::max(clock, cache[i].used);
+    ScratchEntry* chosen = nullptr;
+    for (int i = 0; i < 12; ++i) {
+        ScratchEntry& entry = cache[i];
+        if (!entry.owner) {
+            chosen = &entry;
+            break;
+        }
+        if (entry.owner == domain && entry.precision == precision &&
+            entry.tile_m == tile_m && entry.tile_n == tile_n && entry.tile_k == tile_k) {
+            entry.used = ++clock;
+            return &entry.buffers;
+        }
+        if (!chosen || entry.used < chosen->used) chosen = &entry;
+    }
+    chosen->buffers.reset();
+    chosen->buffers.ctx = domain->ctx;
+    chosen->owner = domain;
+    chosen->tile_m = tile_m;
+    chosen->tile_n = tile_n;
+    chosen->tile_k = tile_k;
+    chosen->precision = precision;
+    chosen->used = ++clock;
+    return &chosen->buffers;
+}
+
+TileBuffers* packed_scratch(const PackedBImpl* p, size_t tile_m, TilePrecision precision) {
+    tile_m = quant_resident_tile_m(tile_m, p->tile_k, p->tile_n);
+    return shared_scratch(p->domain, tile_m, p->tile_n, p->tile_k, precision);
+}
+
 TileBuffers* quant_scratch(const PackedBImpl* p, size_t tile_m, size_t tile_n) {
-    return ensure_scratch(&p->scratch, tile_m, tile_n, p->tile_k);
+    tile_m = quant_resident_tile_m(tile_m, p->tile_k, tile_n);
+    return shared_scratch(p->domain, tile_m, tile_n, p->tile_k, TilePrecision::INT8);
 }
 
 }  // namespace
@@ -2602,7 +3651,7 @@ int f16f16f32_packed_b(rk_npu_iommu_domain* domain, int M, int N, int K,
     const BSource src = quant_source(p);
     return run_gemm<uint16_t, float>(domain, M, N, K, 1, a, nullptr, c,
         [](float value, size_t, size_t) { return value; }, TilePrecision::FP16,
-        RK_NPU_FUSE_NONE, nullptr, quant_scratch(p, tile_m, p->tile_n), false, nullptr,
+        RK_NPU_FUSE_NONE, nullptr, packed_scratch(p, tile_m, TilePrecision::FP16), false, nullptr,
         &src, p->tile_k, tile_m, p->tile_n);
 }
 
@@ -2617,7 +3666,7 @@ int f16f16f16_packed_b(rk_npu_iommu_domain* domain, int M, int N, int K,
         [](float value, size_t, size_t) {
             return rknpu2_matmul_open::bits::float_to_half(value);
         }, TilePrecision::FP16, RK_NPU_FUSE_NONE, nullptr,
-        quant_scratch(p, tile_m, p->tile_n), false, nullptr, &src, p->tile_k, tile_m,
+        packed_scratch(p, tile_m, TilePrecision::FP16), false, nullptr, &src, p->tile_k, tile_m,
         p->tile_n);
 }
 
@@ -2631,9 +3680,13 @@ extern "C" int rk_npu_rk3562_quant_f32_packed(
     if (!p) return RK_NPU_ERR_PARAM;
     const size_t tile_m = quant_tile_m(M);
     const BSource src = quant_source(p);
+    if (p->checked_scales != scales_b) {
+        if (!scales_valid(scales_b, N)) return RK_NPU_ERR_PARAM;
+        p->checked_scales = scales_b;
+    }
     return run_quant(domain, M, N, K, weight_bits, a, nullptr, scales_a, scales_b, c,
                      false, quant_scratch(p, tile_m, p->tile_n), &src, p->tile_k,
-                     tile_m, p->tile_n);
+                     tile_m, p->tile_n, true);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }
@@ -2646,9 +3699,13 @@ extern "C" int rk_npu_rk3562_quant_f16_packed(
     if (!p) return RK_NPU_ERR_PARAM;
     const size_t tile_m = quant_tile_m(M);
     const BSource src = quant_source(p);
+    if (p->checked_scales != scales_b) {
+        if (!scales_valid(scales_b, N)) return RK_NPU_ERR_PARAM;
+        p->checked_scales = scales_b;
+    }
     return run_quant(domain, M, N, K, weight_bits, a, nullptr, scales_a, scales_b, c,
                      false, quant_scratch(p, tile_m, p->tile_n), &src, p->tile_k,
-                     tile_m, p->tile_n);
+                     tile_m, p->tile_n, true);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }

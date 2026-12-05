@@ -37,13 +37,35 @@ bool gemm_plan_edges(rk_npu_iommu_domain* domain, const char* device) {
     cfg.tile_n = 256;
     cfg.k_tile = 128;
     auto plan = make_plan(domain, cfg);
-    std::vector<uint16_t> a(M * K, float_to_half(0.5f)), b(K * N, float_to_half(0.25f));
+    std::vector<uint16_t> a(M * K), b(K * N);
+    for (int m = 0; m < M; ++m)
+        for (int k = 0; k < K; ++k)
+            a[size_t(m) * K + k] = float_to_half(float((m + 1) * (k % 5 - 2)) / 8.0f);
+    for (int k = 0; k < K; ++k)
+        for (int n = 0; n < N; ++n)
+            b[size_t(k) * N + n] = float_to_half(float((n % 7 - 3) * (k % 3 - 1)) / 16.0f);
     std::vector<float> out(M * N);
-    const float expected = K * 0.125f;
     if (!plan || rk_npu_rk3562_gemm_plan_pack_b(plan.get(), b.data()) ||
-        rk_npu_rk3562_gemm_plan_run(plan.get(), M, a.data(), out.data()) ||
-        !std::all_of(out.begin(), out.end(), [expected](float x) { return x == expected; }))
+        rk_npu_rk3562_gemm_plan_run(plan.get(), M, a.data(), out.data()))
         return false;
+    const auto matches_reference = [&]() {
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                float expected = 0.0f;
+                for (int k = 0; k < K; ++k)
+                    expected += half_to_float(a[size_t(m) * K + k]) *
+                                half_to_float(b[size_t(k) * N + n]);
+                const float actual = out[size_t(m) * N + n];
+                if (std::abs(actual - expected) > 1e-5f * (1.0f + std::abs(expected))) {
+                    std::fprintf(stderr,
+                                 "K-tiled A packing mismatch M=%d N=%d K=%d at (%d,%d): got %.8g expected %.8g\n",
+                                 M, N, K, m, n, actual, expected);
+                    return false;
+                }
+            }
+        return true;
+    };
+    if (!matches_reference()) return false;
 
     {
         // 128-row plans hit a 384-element K cap; the automatic cap must round
@@ -117,7 +139,7 @@ bool gemm_plan_edges(rk_npu_iommu_domain* domain, const char* device) {
     if (!packed || rk_npu_rk3562_packed_b_upload(packed.get(), b.data())) return false;
     const auto* mem = rk_npu_rk3562_packed_b_mem(packed.get());
     if (!mem || rk_npu_rk3562_gemm_run_device_b(plan.get(), M, a.data(), mem, out.data()) ||
-        !std::all_of(out.begin(), out.end(), [expected](float x) { return x == expected; }))
+        !matches_reference())
         return false;
     const auto check = [&](const rk_npu_mem& candidate, int expected_status) {
         return rk_npu_rk3562_gemm_run_device_b(plan.get(), M, a.data(), &candidate, out.data()) ==

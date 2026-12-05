@@ -25,7 +25,7 @@ double now_ms() {
 }
 
 struct QuantCase {
-    int M, N, K;
+    int M, N, K, bits;
     std::vector<float> a;
     std::vector<float> scales_a;
     std::vector<int8_t> b;
@@ -34,7 +34,7 @@ struct QuantCase {
 
 QuantCase make_case(int M, int N, int K, int bits, bool static_scale) {
     QuantCase c;
-    c.M = M; c.N = N; c.K = K;
+    c.M = M; c.N = N; c.K = K; c.bits = bits;
     c.a.resize(size_t(M) * K);
     c.b.resize(size_t(K) * N);
     c.scales_b.resize(N);
@@ -68,6 +68,304 @@ bool quant_case(rk_npu_iommu_domain* domain, const QuantCase& c, int bits, bool 
         return false;
     }
     return true;
+}
+
+// Exercise decode -> multi-M-tile prefill -> decode on the same resident
+// weights. A long K also covers the tail of the larger automatic K tile.
+bool resident_prefill_decode(rk_npu_iommu_domain* domain) {
+    constexpr int N = 65, K = 1153;
+    auto c = make_case(129, N, K, 8, false);
+    auto* packed = rk_npu_rk3562_quant_b_create(domain, N, K, 8, 0, 0);
+    if (!packed) return false;
+    bool ok = rk_npu_rk3562_quant_b_upload(packed, c.b.data()) == RK_NPU_OK;
+    for (int rows : {1, 17, 65, 129, 1}) {
+        std::vector<float> actual(size_t(rows) * N);
+        ok = ok && rk_npu_rk3562_quant_f32_packed(domain, rows, N, K, 8,
+            c.a.data(), nullptr, packed, c.scales_b.data(), actual.data()) == RK_NPU_OK;
+        for (int m = 0; ok && m < rows; ++m) {
+            const float* a = c.a.data() + size_t(m) * K;
+            float max_abs = 0;
+            for (int k = 0; k < K; ++k) max_abs = std::max(max_abs, std::abs(a[k]));
+            const float scale = max_abs / 127.0f;
+            for (int n = 0; n < N; ++n) {
+                int32_t sum = 0;
+                for (int k = 0; k < K; ++k)
+                    sum += int32_t(std::round(std::clamp(a[k] * (1.0f / scale), -127.0f, 127.0f))) *
+                           int32_t(c.b[size_t(k) * N + n]);
+                const float expected = (float(sum) * scale) * c.scales_b[n];
+                if (std::abs(actual[size_t(m) * N + n] - expected) > 1e-5f * (1 + std::abs(expected))) {
+                    std::printf("resident prefill mismatch rows=%d row=%d col=%d\n", rows, m, n);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) break;
+    }
+    rk_npu_rk3562_quant_b_free(packed);
+    return ok;
+}
+
+/* Reference of the quantized runners for a case with per-row scales: a row is
+ * quantized with max_abs / 127, rounded half away from zero and clamped, and
+ * the int32 accumulators are scaled by both scales. */
+bool quant_matches_cpu(const QuantCase& c, int rows, const float* actual, const char* what) {
+    for (int m = 0; m < rows; ++m) {
+        const float* a = c.a.data() + size_t(m) * c.K;
+        float max_abs = 0;
+        for (int k = 0; k < c.K; ++k) max_abs = std::max(max_abs, std::abs(a[k]));
+        const float scale = max_abs / 127.0f;
+        for (int n = 0; n < c.N; ++n) {
+            int32_t sum = 0;
+            for (int k = 0; k < c.K; ++k)
+                sum += int32_t(std::round(std::clamp(a[k] * (1.0f / scale), -127.0f, 127.0f))) *
+                       int32_t(c.b[size_t(k) * c.N + n]);
+            const float expected = (float(sum) * scale) * c.scales_b[n];
+            // Written so that an output left at NaN fails.
+            const float error = std::abs(actual[size_t(m) * c.N + n] - expected);
+            if (!(error <= 1e-5f * (1 + std::abs(expected)))) {
+                std::printf("%s mismatch rows=%d row=%d col=%d\n", what, rows, m, n);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Runs `rows` of a case through resident weights.  The outputs start as NaN,
+ * so a row or column the runner leaves out cannot pass. */
+bool resident_rows(rk_npu_iommu_domain* domain, const QuantCase& c, int rows,
+                   const rk_npu_rk3562_quant_b* packed, const char* what) {
+    std::vector<float> actual(size_t(rows) * c.N, 0.0f / 0.0f);
+    const int rc = rk_npu_rk3562_quant_f32_packed(domain, rows, c.N, c.K, c.bits, c.a.data(),
+                                                  nullptr, packed, c.scales_b.data(), actual.data());
+    if (rc != RK_NPU_OK) {
+        std::printf("%s rows=%d run rc=%d\n", what, rows, rc);
+        return false;
+    }
+    return quant_matches_cpu(c, rows, actual.data(), what);
+}
+
+/* A handle with its weights uploaded, or nullptr. */
+rk_npu_rk3562_quant_b* resident_handle(rk_npu_iommu_domain* domain, const QuantCase& c,
+                                       int k_tile, int tile_n) {
+    auto* packed = rk_npu_rk3562_quant_b_create(domain, c.N, c.K, c.bits, k_tile, tile_n);
+    if (packed && rk_npu_rk3562_quant_b_upload(packed, c.b.data()) != RK_NPU_OK) {
+        rk_npu_rk3562_quant_b_free(packed);
+        return nullptr;
+    }
+    return packed;
+}
+
+// Automatic weights take the native layout of the streaming tile program.
+// The shapes cover how it splits a call: rows padded to four, more row parts
+// than one task may load, K segments with and without a tail, more columns
+// than one 8176 chunk, a column count off 16, outputs around the 192 KiB the
+// epilogue keeps in cache, and more K segments than the epilogue prefetches.
+bool resident_shapes(rk_npu_iommu_domain* domain) {
+    struct Shape { int N, K; std::vector<int> rows; };
+    const Shape shapes[] = {
+        {16, 64, {1, 2, 3, 5, 6, 7, 13}},
+        {7, 65, {1, 4}},                // fewer columns than 16, a 64 tail of K
+        {65, 4096 + 64, {1, 4}},        // two K segments
+        {33, 4096 * 2 + 192, {1}},      // three K segments
+        {16, 4096, {1, 100, 219, 220}}, // a task loads 48 rows
+        {33, 896, {1, 220, 256}},       // a task loads 219 rows
+        {48, 4096 + 512, {64}},         // two K segments of several rows
+        {8209, 64, {1, 4}},             // a chunk of 33 columns after a full one
+        {800, 64, {64, 201}},           // 200 KiB and 632 KiB of output
+        {16, 65536 + 64, {1}},          // 17 K segments
+    };
+    bool ok = true;
+    for (const Shape& shape : shapes) {
+        const int most = *std::max_element(shape.rows.begin(), shape.rows.end());
+        const QuantCase c = make_case(most, shape.N, shape.K, 8, false);
+        auto* packed = resident_handle(domain, c, 0, 0);
+        if (!packed) {
+            std::printf("native layout create/upload failed N=%d K=%d\n", shape.N, shape.K);
+            ok = false;
+            continue;
+        }
+        for (int rows : shape.rows) ok &= resident_rows(domain, c, rows, packed, "native layout");
+        rk_npu_rk3562_quant_b_free(packed);
+    }
+    return ok;
+}
+
+// The CBUF banks of inputs of a task follow its tile and its rows: one bank
+// fewer per bank of weights up to seven while the inputs fit that many banks,
+// then six or five by the K length.  Each side of every threshold of that
+// rule gets a shape; `banks` is what its first task takes, and a count the
+// core does not take, or inputs beyond their banks, fails the run.
+bool stream_bank_counts(rk_npu_iommu_domain* domain) {
+    struct Shape { int M, N, K, banks; };
+    const Shape shapes[] = {
+        {1, 16, 2048, 7},
+        {1, 64, 1024, 6},
+        {1, 80, 896, 5},
+        {1, 32, 4096, 4},
+        {1, 48, 3200, 3},
+        {1, 48, 4096, 2},
+        {1, 80, 2496, 1},
+        {1, 64, 4096, 6},   // eight banks of weights, a whole ring of K
+        {1, 128, 2176, 6},  // 34 K blocks
+        {1, 896, 768, 6},
+        {64, 896, 768, 6},
+        {1, 112, 2304, 6},  // 36 blocks from seven column groups on
+        {1, 96, 2560, 6},   // 40 blocks from six
+        {1, 80, 3072, 6},   // 48 blocks from five
+        {1, 80, 2560, 5},   // the same three lengths with fewer column groups
+        {1, 96, 2432, 5},
+        {1, 112, 2240, 5},
+        {1, 80, 3200, 5},   // the K blocks the core rejects with six
+        {13, 80, 3584, 5},
+        {1, 300, 4032, 5},
+        {16, 48, 4096, 2},  // two banks of inputs exactly: the narrow count holds
+        {17, 48, 4096, 6},  // one row more takes six banks
+        {64, 48, 4096 + 512, 6},
+        {32, 48, 3072, 3},
+        {36, 48, 3072, 6},
+        {65, 48, 3072, 6},  // two row parts, the second back on the narrow count
+        {48, 80, 2240, 6},
+        {96, 80, 1536, 6},
+        {128, 80, 1024, 5},
+        {65, 80, 2496, 5},  // more inputs than one bank holds, and no six for 39 blocks
+        {96, 112, 2496, 5},
+        {200, 300, 3200, 5},  // row parts cut to what five banks hold
+        {4, 8224, 64, 6},   // every column chunk keeps the banks of the whole N
+        {64, 8224, 2496, 5},
+    };
+    bool ok = true;
+    for (const Shape& shape : shapes) {
+        const QuantCase c = make_case(shape.M, shape.N, shape.K, 8, false);
+        auto* packed = resident_handle(domain, c, 0, 0);
+        char what[80];
+        std::snprintf(what, sizeof what, "input banks %d M=%d N=%d K=%d", shape.banks, shape.M,
+                      shape.N, shape.K);
+        if (!packed) {
+            std::printf("%s create/upload failed\n", what);
+            ok = false;
+            continue;
+        }
+        ok &= resident_rows(domain, c, shape.M, packed, what);
+        rk_npu_rk3562_quant_b_free(packed);
+    }
+    return ok;
+}
+
+// Explicit tiles keep the tiled runner: every tile a caller may pick, with
+// decode and prefill rows on the same weights.
+bool resident_tiled(rk_npu_iommu_domain* domain) {
+    constexpr int N = 145, K = 1153;
+    bool ok = true;
+    for (int bits : {4, 8})
+        for (int tile_n : {16, 48, 128, 256})
+            for (int k_tile : {0, 64, 512, 1024}) {
+                const QuantCase c = make_case(129, N, K, bits, false);
+                auto* packed = resident_handle(domain, c, k_tile, tile_n);
+                if (!packed) {
+                    std::printf("tiled create/upload failed bits=%d tile_n=%d k_tile=%d\n",
+                                bits, tile_n, k_tile);
+                    ok = false;
+                    continue;
+                }
+                char what[80];
+                std::snprintf(what, sizeof what, "tiled bits=%d tile_n=%d k_tile=%d", bits, tile_n, k_tile);
+                for (int rows : {1, 17, 129}) ok &= resident_rows(domain, c, rows, packed, what);
+                rk_npu_rk3562_quant_b_free(packed);
+            }
+    return ok;
+}
+
+// f16 -> f32.
+float half_to_float(uint16_t bits) {
+    const uint32_t sign = uint32_t(bits & 0x8000) << 16, exponent = (bits >> 10) & 0x1f;
+    const uint32_t fraction = bits & 0x3ff;
+    if (exponent == 0) return std::ldexp(float(fraction), -24) * (sign ? -1.0f : 1.0f);
+    const uint32_t out = sign | fraction * 0x2000u + (exponent == 31 ? 0x7f800000u : (exponent + 112) * 0x800000u);
+    float value;
+    std::memcpy(&value, &out, sizeof value);
+    return value;
+}
+
+// Unpacked weights above one K tile.  The tile cap of the tiled runner is a
+// whole number of K blocks; an unaligned cap used to misplace every column
+// group but the first of the other tiles.
+bool unpacked_split_k(rk_npu_iommu_domain* domain) {
+    struct Shape { int M, N, K; };
+    const Shape shapes[] = {
+        {1, 65, 1153},     // one tile below the cap: four rows, 23 K blocks
+        {13, 65, 1153},    // one tile: 16 rows, 21 K blocks
+        {13, 65, 2048},    // two tiles
+        {13, 65, 3200},    // three tiles
+        {17, 65, 4096 + 64},
+        {13, 300, 1153},   // three column tiles
+        {2, 300, 2048},
+    };
+    bool ok = true;
+    for (const Shape& shape : shapes)
+        for (int bits : {4, 8})
+            for (bool static_scale : {false, true}) {
+                const QuantCase c = make_case(shape.M, shape.N, shape.K, bits, static_scale);
+                const float* sa = static_scale ? c.scales_a.data() : nullptr;
+                std::vector<float> unpacked(size_t(shape.M) * shape.N), resident(unpacked.size());
+                const int plain = rk_npu_rk3562_quant_f32(domain, shape.M, shape.N, shape.K, bits,
+                                                           c.a.data(), c.b.data(), sa, c.scales_b.data(),
+                                                           unpacked.data());
+                auto* packed = resident_handle(domain, c, 0, 0);
+                const int run = packed ? rk_npu_rk3562_quant_f32_packed(
+                    domain, shape.M, shape.N, shape.K, bits, c.a.data(), sa, packed,
+                    c.scales_b.data(), resident.data()) : RK_NPU_ERR_PARAM;
+                char what[96];
+                std::snprintf(what, sizeof what, "unpacked bits=%d static=%d M=%d N=%d K=%d",
+                              bits, int(static_scale), shape.M, shape.N, shape.K);
+                if (plain || run || unpacked != resident) {
+                    std::printf("%s: unpacked rc=%d resident rc=%d equal=%d\n", what, plain, run,
+                                int(unpacked == resident));
+                    ok = false;
+                } else if (!static_scale) {
+                    ok &= quant_matches_cpu(c, shape.M, unpacked.data(), what);
+                }
+                if (packed) rk_npu_rk3562_quant_b_free(packed);
+            }
+    return ok;
+}
+
+// The f16 entry points take halves in and write halves.  Both weight layouts
+// return the same halves, and those are the f32 results rounded.
+bool resident_f16(rk_npu_iommu_domain* domain) {
+    constexpr int M = 13, N = 65, K = 1153;
+    std::vector<uint16_t> a(size_t(M) * K);
+    std::vector<float> scales_a(M);
+    for (size_t i = 0; i < a.size(); ++i)
+        a[i] = uint16_t((i % 3 ? 0u : 0x8000u) | uint32_t(5 + i % 10) << 10 | uint32_t(i * 53 % 1024));
+    for (int m = 0; m < M; ++m) scales_a[m] = 0.002f + 0.0002f * float(m % 5);
+    QuantCase c = make_case(M, N, K, 8, false);
+    for (size_t i = 0; i < a.size(); ++i) c.a[i] = half_to_float(a[i]);
+    auto* packed = resident_handle(domain, c, 0, 0);
+    if (!packed) return false;
+    std::vector<uint16_t> expected(size_t(M) * N), actual(expected.size());
+    std::vector<float> reference(expected.size());
+    bool ok = true;
+    const float* row_scales[] = {nullptr, scales_a.data()};
+    for (const float* static_scale : row_scales) {
+        const int run = rk_npu_rk3562_quant_f32_packed(domain, M, N, K, 8, c.a.data(), static_scale,
+                                                       packed, c.scales_b.data(), reference.data());
+        const int reference_rc = rk_npu_rk3562_quant_f16(domain, M, N, K, 8, a.data(), c.b.data(),
+                                                         static_scale, c.scales_b.data(), expected.data());
+        const int plain = rk_npu_rk3562_quant_f16_packed(domain, M, N, K, 8, a.data(), static_scale,
+                                                         packed, c.scales_b.data(), actual.data());
+        if (run || reference_rc || plain || actual != expected) {
+            std::printf("f16 entry points: f32 packed=%d f16 unpacked=%d f16 packed=%d equal=%d\n",
+                        run, reference_rc, plain, int(actual == expected));
+            ok = false;
+        }
+        // A half keeps eleven significant bits.
+        for (size_t i = 0; i < expected.size(); ++i)
+            ok &= std::abs(half_to_float(actual[i]) - reference[i]) <= 2e-3f * (1 + std::abs(reference[i]));
+    }
+    rk_npu_rk3562_quant_b_free(packed);
+    return ok;
 }
 
 bool packed_guards(rk_npu_iommu_domain* domain) {
@@ -162,6 +460,12 @@ int main(int argc, char** argv) {
             ok &= quant_case(domain, make_case(3, 40, 513, bits, static_scale), bits, static_scale);
         }
     check(ok, "packed W4/W8 quant matches host weights");
+    check(resident_prefill_decode(domain), "resident long-K decode/prefill/decode matches CPU");
+    check(resident_shapes(domain), "native-layout weights match CPU across their split shapes");
+    check(stream_bank_counts(domain), "native-layout tiles take the input banks of their shape");
+    check(resident_tiled(domain), "explicitly tiled resident weights match CPU");
+    check(unpacked_split_k(domain), "unpacked weights above one K tile match CPU");
+    check(resident_f16(domain), "native-layout f16 entry point matches host weights");
     check(packed_guards(domain), "packed weight guards");
     check(packed_roundtrip(domain), "packed weight info/export/import");
     check(flatquant_roundtrip(domain), "packed FlatQuant matches host weights");

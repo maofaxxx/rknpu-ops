@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -144,14 +145,22 @@ static void pack_b_u16(uint16_t* dst, const uint16_t* V, int vdim, int vstride,
                 uint16x8_t c1 = vtrn2q_u16(rr[4], rr[5]);
                 uint16x8_t e0 = vtrn1q_u16(rr[6], rr[7]);
                 uint16x8_t e1 = vtrn2q_u16(rr[6], rr[7]);
-                uint16x8_t f0 = vtrn1q_u32(a0, b0), f1 = vtrn2q_u32(a0, b0);
-                uint16x8_t f2 = vtrn1q_u32(a1, b1), f3 = vtrn2q_u32(a1, b1);
-                uint16x8_t g0 = vtrn1q_u32(c0, e0), g1 = vtrn2q_u32(c0, e0);
-                uint16x8_t g2 = vtrn1q_u32(c1, e1), g3 = vtrn2q_u32(c1, e1);
-                cc[0] = vtrn1q_u64(f0, g0); cc[4] = vtrn2q_u64(f0, g0);
-                cc[2] = vtrn1q_u64(f1, g1); cc[6] = vtrn2q_u64(f1, g1);
-                cc[1] = vtrn1q_u64(f2, g2); cc[5] = vtrn2q_u64(f2, g2);
-                cc[3] = vtrn1q_u64(f3, g3); cc[7] = vtrn2q_u64(f3, g3);
+                uint32x4_t f0 = vtrn1q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(b0));
+                uint32x4_t f1 = vtrn2q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(b0));
+                uint32x4_t f2 = vtrn1q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(b1));
+                uint32x4_t f3 = vtrn2q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(b1));
+                uint32x4_t g0 = vtrn1q_u32(vreinterpretq_u32_u16(c0), vreinterpretq_u32_u16(e0));
+                uint32x4_t g1 = vtrn2q_u32(vreinterpretq_u32_u16(c0), vreinterpretq_u32_u16(e0));
+                uint32x4_t g2 = vtrn1q_u32(vreinterpretq_u32_u16(c1), vreinterpretq_u32_u16(e1));
+                uint32x4_t g3 = vtrn2q_u32(vreinterpretq_u32_u16(c1), vreinterpretq_u32_u16(e1));
+                cc[0] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(f0), vreinterpretq_u64_u32(g0)));
+                cc[4] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(f0), vreinterpretq_u64_u32(g0)));
+                cc[2] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(f1), vreinterpretq_u64_u32(g1)));
+                cc[6] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(f1), vreinterpretq_u64_u32(g1)));
+                cc[1] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(f2), vreinterpretq_u64_u32(g2)));
+                cc[5] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(f2), vreinterpretq_u64_u32(g2)));
+                cc[3] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(f3), vreinterpretq_u64_u32(g3)));
+                cc[7] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(f3), vreinterpretq_u64_u32(g3)));
                 for (int j = 0; j < 8; ++j)
                     vst1q_u16(d + j * 32 + kk0, cc[j]);
             }
@@ -166,6 +175,7 @@ static void pack_b_u16(uint16_t* dst, const uint16_t* V, int vdim, int vstride,
 /* Pack one 32-row k-block from a hot staging buffer into packed B. */
 static void pack_b_u16_block(uint16_t* dst, const uint16_t* rows, int vdim,
                              int vstride, int Kpad, int Npad, int kb) {
+#if defined(__aarch64__)
     for (int cb = 0; cb < Npad / 8; ++cb) {
         const int n0 = cb * 8;
         uint16_t* d = dst + (size_t(cb) * Kpad + size_t(kb) * 32) * 8;
@@ -183,18 +193,22 @@ static void pack_b_u16_block(uint16_t* dst, const uint16_t* rows, int vdim,
                 uint16x8_t b0 = vtrn1q_u16(r2, r3), b1 = vtrn2q_u16(r2, r3);
                 uint16x8_t c0 = vtrn1q_u16(r4, r5), c1 = vtrn2q_u16(r4, r5);
                 uint16x8_t e0 = vtrn1q_u16(r6, r7), e1 = vtrn2q_u16(r6, r7);
-                uint16x8_t f0 = vtrn1q_u32(a0, b0), f1 = vtrn2q_u32(a0, b0);
-                uint16x8_t f2 = vtrn1q_u32(a1, b1), f3 = vtrn2q_u32(a1, b1);
-                uint16x8_t g0 = vtrn1q_u32(c0, e0), g1 = vtrn2q_u32(c0, e0);
-                uint16x8_t g2 = vtrn1q_u32(c1, e1), g3 = vtrn2q_u32(c1, e1);
-                vst1q_u16(d + 0 * 32 + kk0, vtrn1q_u64(f0, g0));
-                vst1q_u16(d + 1 * 32 + kk0, vtrn1q_u64(f2, g2));
-                vst1q_u16(d + 2 * 32 + kk0, vtrn1q_u64(f1, g1));
-                vst1q_u16(d + 3 * 32 + kk0, vtrn1q_u64(f3, g3));
-                vst1q_u16(d + 4 * 32 + kk0, vtrn2q_u64(f0, g0));
-                vst1q_u16(d + 5 * 32 + kk0, vtrn2q_u64(f2, g2));
-                vst1q_u16(d + 6 * 32 + kk0, vtrn2q_u64(f1, g1));
-                vst1q_u16(d + 7 * 32 + kk0, vtrn2q_u64(f3, g3));
+                uint32x4_t f0 = vtrn1q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(b0));
+                uint32x4_t f1 = vtrn2q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(b0));
+                uint32x4_t f2 = vtrn1q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(b1));
+                uint32x4_t f3 = vtrn2q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(b1));
+                uint32x4_t g0 = vtrn1q_u32(vreinterpretq_u32_u16(c0), vreinterpretq_u32_u16(e0));
+                uint32x4_t g1 = vtrn2q_u32(vreinterpretq_u32_u16(c0), vreinterpretq_u32_u16(e0));
+                uint32x4_t g2 = vtrn1q_u32(vreinterpretq_u32_u16(c1), vreinterpretq_u32_u16(e1));
+                uint32x4_t g3 = vtrn2q_u32(vreinterpretq_u32_u16(c1), vreinterpretq_u32_u16(e1));
+                vst1q_u16(d + 0 * 32 + kk0, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(f0), vreinterpretq_u64_u32(g0))));
+                vst1q_u16(d + 1 * 32 + kk0, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(f2), vreinterpretq_u64_u32(g2))));
+                vst1q_u16(d + 2 * 32 + kk0, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(f1), vreinterpretq_u64_u32(g1))));
+                vst1q_u16(d + 3 * 32 + kk0, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(f3), vreinterpretq_u64_u32(g3))));
+                vst1q_u16(d + 4 * 32 + kk0, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(f0), vreinterpretq_u64_u32(g0))));
+                vst1q_u16(d + 5 * 32 + kk0, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(f2), vreinterpretq_u64_u32(g2))));
+                vst1q_u16(d + 6 * 32 + kk0, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(f1), vreinterpretq_u64_u32(g1))));
+                vst1q_u16(d + 7 * 32 + kk0, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(f3), vreinterpretq_u64_u32(g3))));
             }
         } else {
             for (int kk = 0; kk < 32; ++kk)
@@ -203,6 +217,16 @@ static void pack_b_u16_block(uint16_t* dst, const uint16_t* rows, int vdim,
                         ? rows[size_t(kk) * vstride + n0 + c8] : 0;
         }
     }
+#else
+    for (int cb = 0; cb < Npad / 8; ++cb) {
+        const int n0 = cb * 8;
+        uint16_t* d = dst + (size_t(cb) * Kpad + size_t(kb) * 32) * 8;
+        for (int kk = 0; kk < 32; ++kk)
+            for (int c8 = 0; c8 < 8; ++c8)
+                d[c8 * 32 + kk] = n0 + c8 < vdim
+                    ? rows[size_t(kk) * vstride + n0 + c8] : 0;
+    }
+#endif
 }
 
 static int write_packed_b(rk_npu_tsa_f16_plan* p, const uint16_t* V) {
