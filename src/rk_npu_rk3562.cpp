@@ -1,4 +1,5 @@
 #include "rk_npu_rk3562.h"
+#include "rk_npu_swiglu_fp32_neon.h"
 #include "rk_npu_rk3562_gemm.h"
 #include "rk_npu_rk3562_packed_kv.h"
 #include "rk_npu_internal.h"
@@ -25,7 +26,7 @@ struct PackedBImpl;
 // INT8 matmul over weights in the native layout, see "Streaming INT8 matmul".
 template <typename Output, typename Epilogue>
 int run_stream_gemm(rk_npu_iommu_domain* domain, const PackedBImpl* p, int M, int N, int K,
-                    const int8_t* codes, Output* c, Epilogue epilogue);
+                    const int8_t* codes, Output* c, Epilogue epilogue, bool swiglu = false);
 
 namespace {
 
@@ -848,7 +849,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
              bool transpose_a = false, int lda = 0, int ldb = 0, int ldc = 0,
              size_t a_batch_stride = 0, size_t b_batch_stride = 0, size_t c_batch_stride = 0,
              bool b_broadcast = false, bool copy_output = true,
-             const rk_npu_mem* device_a = nullptr, bool reuse_b = false) {
+             const rk_npu_mem* device_a = nullptr, bool reuse_b = false, bool swiglu = false) {
     if (!domain || !domain->ctx || M <= 0 || N <= 0 || K <= 0 || batches <= 0 ||
         (!a && !device_a) || (!b && !resident_b && !reuse_b) || (!c && copy_output))
         return RK_NPU_ERR_PARAM;
@@ -867,7 +868,7 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
             return RK_NPU_ERR_PARAM;
         }
         return run_stream_gemm<Output>(domain, resident_b->stream, M, N, K,
-                                       reinterpret_cast<const int8_t*>(a), c, epilogue);
+                                       reinterpret_cast<const int8_t*>(a), c, epilogue, swiglu);
     }
     const int a_ld = lda > 0 ? lda : (transpose_a ? M : K);
     const int b_ld = ldb > 0 ? ldb : (transpose_b ? K : N);
@@ -1683,6 +1684,166 @@ int stream_prepare(rk_npu_iommu_domain* domain, StreamScratch& scratch) {
     return RK_NPU_OK;
 }
 
+/* Feed-forward gate_up output read in place: the accumulators of columns
+ * [0, N / 2) are the gates and of [N / 2, N) the up inputs, and every row of
+ * `c` gets silu(gate) * up, N / 2 floats.  A four-row block of a column group
+ * is one 64-byte line on each side, so the accumulators are read the way the
+ * core wrote them and no gate or up value is stored on the way.  The values
+ * equal those of the float output followed by the library's FP32 SwiGLU
+ * (std::exp stands in for that kernel where there is no NEON). */
+int stream_swiglu(const StreamPlan& plan, const TileBuffers& buffers,
+                  const QuantEpilogue<float>& epilogue, float* c, size_t N) {
+    const size_t width = N / 2;
+    // One K segment only: several have one partial accumulator each.
+    if (plan.segments.size() != 1 || width % 16 != 0) return RK_NPU_ERR_PARAM;
+    const auto* outputs = static_cast<const int32_t*>(buffers.c.vaddr);
+    const float* col = epilogue.col_scale;
+    const float* row_scale = epilogue.row_scale;
+    // First accumulator of column `n` of a row part.  The column chunks of a
+    // part are tasks in part order, each in (tile_n/4, rows, 4) order.
+    auto column = [&](size_t part, size_t n) {
+        const size_t chunk = n / StreamTileN;
+        return outputs + plan.tasks[part * plan.chunks + chunk].output / sizeof(int32_t) +
+               (n - chunk * StreamTileN) / 4 * plan.part_rows[part] * 4;
+    };
+#if !defined(__aarch64__)
+    const auto activate = [](float gate, float up) {
+        return (gate / (1.0f + std::exp(-gate))) * up;
+    };
+#endif
+    size_t part = 0, first_row = 0;
+    for (const size_t rows : plan.part_rows) {
+        const size_t live = plan.part_real[part];
+#if !defined(__aarch64__)
+        for (size_t row = 0; row < live; ++row) {
+            const float scale = row_scale[first_row + row];
+            float* dst = c + (first_row + row) * width;
+            for (size_t n = 0; n < width; ++n) {
+                const float gate = (float(column(part, n)[row * 4 + n % 4]) * scale) * col[n];
+                const float up =
+                    (float(column(part, width + n)[row * 4 + n % 4]) * scale) * col[width + n];
+                dst[n] = activate(gate, up);
+            }
+        }
+#else
+        // A four-row block of a column group is one 64-byte line on each
+        // side.  silu(gate) * up is sixteen elements at a time, the width of
+        // the FP32 SwiGLU kernel, and its four results go to the four rows.
+        const auto block = [&](size_t part, size_t first, size_t n, float* const (&line)[4],
+                               const float32x4_t (&scale)[4], size_t count) {
+            const int32x4x4_t g = vld1q_s32_x4(column(part, n) + first * 4);
+            const int32x4x4_t u = vld1q_s32_x4(column(part, width + n) + first * 4);
+            const float32x4_t gate_col = vld1q_f32(col + n), up_col = vld1q_f32(col + width + n);
+            alignas(16) float gates[16], ups[16], y[16];
+            for (size_t r = 0; r < 4; ++r) {
+                vst1q_f32(gates + r * 4,
+                          vmulq_f32(vmulq_f32(vcvtq_f32_s32(g.val[r]), scale[r]), gate_col));
+                vst1q_f32(ups + r * 4,
+                          vmulq_f32(vmulq_f32(vcvtq_f32_s32(u.val[r]), scale[r]), up_col));
+            }
+            rknpu2_matmul_open::detail::swiglu_fp32::apply16<false>(gates, ups, y);
+            for (size_t r = 0; r < count; ++r) vst1q_f32(line[r] + n, vld1q_f32(y + r * 4));
+        };
+        if (rows == 1) {
+            // A single row: sixteen columns of each side are four lines.
+            const float32x4_t scale = vdupq_n_f32(row_scale[first_row]);
+            float* line = c + first_row * width;
+            for (size_t n = 0; n < width; n += 16) {
+                const int32x4x4_t g = vld1q_s32_x4(column(part, n));
+                const int32x4x4_t u = vld1q_s32_x4(column(part, width + n));
+                alignas(16) float gates[16], ups[16], y[16];
+                for (size_t i = 0; i < 4; ++i) {
+                    vst1q_f32(gates + i * 4, vmulq_f32(vmulq_f32(vcvtq_f32_s32(g.val[i]), scale),
+                                                       vld1q_f32(col + n + i * 4)));
+                    vst1q_f32(ups + i * 4, vmulq_f32(vmulq_f32(vcvtq_f32_s32(u.val[i]), scale),
+                                                     vld1q_f32(col + width + n + i * 4)));
+                }
+                rknpu2_matmul_open::detail::swiglu_fp32::apply16<false>(gates, ups, y);
+                vst1q_f32_x4(line + n, {vld1q_f32(y), vld1q_f32(y + 4), vld1q_f32(y + 8),
+                                        vld1q_f32(y + 12)});
+            }
+        } else if (rows >= 16 && width >= 1024) {
+            // Prefill: a column group's rows are one run of the accumulators
+            // on each side, so a thread reads a range of column groups from
+            // start to end and the runs stream sixteen lines ahead.
+            const size_t units = ((width / 4) + 63) / 64;   // 256 columns per unit
+            const float* scales = row_scale + first_row;
+            float* out = c + first_row * width;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+            for (std::ptrdiff_t unit = 0; unit < std::ptrdiff_t(units); ++unit) {
+                const size_t begin = size_t(unit) * 256;
+                const size_t end = std::min(width, begin + 256);
+                for (size_t n = begin; n < end; n += 4) {
+                    const int32_t* gates = column(part, n);
+                    const int32_t* ups = column(part, width + n);
+                    const float32x4_t gate_col = vld1q_f32(col + n), up_col = vld1q_f32(col + width + n);
+                    for (size_t first = 0; first < live; first += 4) {
+                        __builtin_prefetch(gates + first * 4 + 256);
+                        __builtin_prefetch(ups + first * 4 + 256);
+                        const int32x4x4_t g = vld1q_s32_x4(gates + first * 4);
+                        const int32x4x4_t u = vld1q_s32_x4(ups + first * 4);
+                        alignas(16) float gate[16], up[16], y[16];
+                        // Padded rows of a part have no row scale and are not
+                        // stored.
+                        const size_t count = std::min<size_t>(4, live - first);
+                        for (size_t r = 0; r < 4; ++r) {
+                            const float32x4_t scale = vdupq_n_f32(scales[first + std::min(r, count - 1)]);
+                            vst1q_f32(gate + r * 4,
+                                      vmulq_f32(vmulq_f32(vcvtq_f32_s32(g.val[r]), scale), gate_col));
+                            vst1q_f32(up + r * 4,
+                                      vmulq_f32(vmulq_f32(vcvtq_f32_s32(u.val[r]), scale), up_col));
+                        }
+                        rknpu2_matmul_open::detail::swiglu_fp32::apply16<false>(gate, up, y);
+                        for (size_t r = 0; r < count; ++r)
+                            vst1q_f32(out + (first + r) * width + n, vld1q_f32(y + r * 4));
+                    }
+                }
+            }
+        } else {
+            // The blocks of four rows are independent.
+            const size_t blocks = (live + 3) / 4;
+            const float* scales = row_scale + first_row;
+            float* out = c + first_row * width;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (blocks >= 8 && width >= 1024)
+#endif
+            for (std::ptrdiff_t b = 0; b < std::ptrdiff_t(blocks); ++b) {
+                const size_t first = size_t(b) * 4;
+                const size_t count = std::min<size_t>(4, live - first);
+                float* line[4];
+                float32x4_t scale[4];
+                for (size_t r = 0; r < count; ++r) {
+                    scale[r] = vdupq_n_f32(scales[first + r]);
+                    line[r] = out + (first + r) * width;
+                }
+                for (size_t r = count; r < 4; ++r) {
+                    // Padded rows of a part have no row scale; they are not stored.
+                    scale[r] = scale[count - 1];
+                    line[r] = line[count - 1];
+                }
+                // A cold strided line costs a memory latency here, and lines
+                // requested further ahead than these are gone again by the
+                // time they are read: four column groups at a time.
+                for (size_t n = 0; n < width; n += 4) {
+                    if ((n / 4 & 3) == 0) {
+                        for (size_t e = 4; e < 8 && n + e * 4 < width; ++e) {
+                            __builtin_prefetch(column(part, n + e * 4) + first * 4);
+                            __builtin_prefetch(column(part, width + n + e * 4) + first * 4);
+                        }
+                    }
+                    block(part, first, n, line, scale, count);
+                }
+            }
+        }
+#endif
+        first_row += live;
+        ++part;
+    }
+    return RK_NPU_OK;
+}
+
 int sync_offset(rk_npu_ctx* ctx, const rk_npu_mem& memory, size_t offset, size_t bytes,
                 rk_npu_sync_dir direction) {
     rk_npu_mem view{};
@@ -1830,7 +1991,7 @@ int stream_b_upload(PackedBImpl* p, const int8_t* b) {
 
 template <typename Output, typename Epilogue>
 int run_stream_gemm(rk_npu_iommu_domain* domain, const PackedBImpl* p, int M, int N, int K,
-                    const int8_t* codes, Output* c, Epilogue epilogue) {
+                    const int8_t* codes, Output* c, Epilogue epilogue, bool swiglu) {
     StreamScratch& scratch = stream_scratch(domain, size_t(M), size_t(N), size_t(K));
     if (!scratch.ready) {
         const int prepared = stream_prepare(domain, scratch);
@@ -1858,6 +2019,11 @@ int run_stream_gemm(rk_npu_iommu_domain* domain, const PackedBImpl* p, int M, in
                            plan.tasks.size();
         const int rc = stream_submit(scratch, first, last);
         if (rc != RK_NPU_OK) return rc;
+    }
+    if (swiglu) {
+        if constexpr (std::is_same_v<Epilogue, QuantEpilogue<float>>)
+            return stream_swiglu(plan, buffers, epilogue, c, size_t(N));
+        return RK_NPU_ERR_PARAM;
     }
 
     // Every task wrote int32 accumulators in (tile_n/4, rows, 4) order, the K
@@ -3403,11 +3569,12 @@ int run_quant_codes(rk_npu_iommu_domain* domain, int M, int N, int K,
                     const int8_t* codes, const int8_t* b, const float* row_scale,
                     const float* scales_b, Output* c, TileBuffers* scratch,
                     const BSource* resident_b, size_t k_tile_override,
-                    size_t tile_m, size_t tile_n) {
+                    size_t tile_m, size_t tile_n, bool swiglu = false) {
     return run_gemm<int8_t, uint32_t>(domain, M, N, K, 1, codes,
         resident_b ? nullptr : b, c, QuantEpilogue<Output>{row_scale, scales_b, size_t(N)},
         TilePrecision::INT8, RK_NPU_FUSE_NONE, nullptr, scratch, false, nullptr,
-        resident_b, k_tile_override, tile_m, tile_n);
+        resident_b, k_tile_override, tile_m, tile_n, false, 0, 0, 0, 0, 0, 0, false, true,
+        nullptr, false, swiglu);
 }
 
 template <typename Input, typename Output>
@@ -3416,7 +3583,7 @@ int run_quant(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
               const float* scales_b, Output* c, bool nearest_even = false,
               TileBuffers* scratch = nullptr, const BSource* resident_b = nullptr,
               size_t k_tile_override = 0, size_t tile_m = 0, size_t tile_n = TileN,
-              bool scales_checked = false) {
+              bool scales_checked = false, bool swiglu = false) {
     if (!domain || M <= 0 || N <= 0 || K <= 0 || !a || (!b && !resident_b) || !scales_b || !c ||
         (weight_bits != 4 && weight_bits != 8) ||
         uint64_t(M) * K > PTRDIFF_MAX / sizeof(*a) || uint64_t(K) * N > PTRDIFF_MAX ||
@@ -3494,7 +3661,7 @@ int run_quant(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
 
     return run_quant_codes<Output>(domain, M, N, K, codes.data(), b, row_scale.data(),
                                    scales_b, c, scratch, resident_b, k_tile_override,
-                                   tile_m, tile_n);
+                                   tile_m, tile_n, swiglu);
 }
 
 }  // namespace
@@ -3672,10 +3839,11 @@ int f16f16f16_packed_b(rk_npu_iommu_domain* domain, int M, int N, int K,
 
 }  // namespace rknpu2_matmul_open::rk3562
 
-extern "C" int rk_npu_rk3562_quant_f32_packed(
-    rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
-    const float* a, const float* scales_a, const rk_npu_rk3562_quant_b* packed_b,
-    const float* scales_b, float* c) try {
+namespace {
+
+int quant_f32_packed(rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+                     const float* a, const float* scales_a, const rk_npu_rk3562_quant_b* packed_b,
+                     const float* scales_b, float* c, bool swiglu) {
     const auto* p = quant_handle(packed_b, N, K, weight_bits);
     if (!p) return RK_NPU_ERR_PARAM;
     const size_t tile_m = quant_tile_m(M);
@@ -3686,7 +3854,31 @@ extern "C" int rk_npu_rk3562_quant_f32_packed(
     }
     return run_quant(domain, M, N, K, weight_bits, a, nullptr, scales_a, scales_b, c,
                      false, quant_scratch(p, tile_m, p->tile_n), &src, p->tile_k,
-                     tile_m, p->tile_n, true);
+                     tile_m, p->tile_n, true, swiglu);
+}
+
+}  // namespace
+
+extern "C" int rk_npu_rk3562_quant_f32_packed(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+    const float* a, const float* scales_a, const rk_npu_rk3562_quant_b* packed_b,
+    const float* scales_b, float* c) try {
+    return quant_f32_packed(domain, M, N, K, weight_bits, a, scales_a, packed_b, scales_b, c, false);
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
+}
+
+/* SwiGLU of a gate_up projection: `c` gets M rows of N / 2 floats, each
+ * silu(gate) * up, with the gates in columns [0, N / 2) of the weights and the
+ * up inputs in [N / 2, N).  The values equal those of the float output of
+ * rk_npu_rk3562_quant_f32_packed followed by the library's FP32 SwiGLU kernel;
+ * the accumulators are read where the core wrote them, so the 2 * N floats of
+ * a row never exist. */
+extern "C" int rk_npu_rk3562_quant_f32_packed_swiglu(
+    rk_npu_iommu_domain* domain, int M, int N, int K, int weight_bits,
+    const float* a, const float* scales_a, const rk_npu_rk3562_quant_b* packed_b,
+    const float* scales_b, float* c) try {
+    return quant_f32_packed(domain, M, N, K, weight_bits, a, scales_a, packed_b, scales_b, c, true);
 } catch (const std::bad_alloc&) {
     return RK_NPU_ERR_NOMEM;
 }

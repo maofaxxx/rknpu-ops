@@ -187,6 +187,16 @@ int rk_npu_rk3562_quant_f32_packed(rk_npu_iommu_domain* domain, int M, int N, in
                                    int weight_bits, const float* A, const float* A_scale,
                                    const rk_npu_rk3562_quant_b* B, const float* B_scale,
                                    float* C);
+/* SwiGLU of a gate_up projection: C gets M rows of N / 2 floats, each
+ * silu(gate) * up, with the gates in columns [0, N / 2) of B and the up inputs
+ * in [N / 2, N).  The values equal C of rk_npu_rk3562_quant_f32_packed followed
+ * by the library's FP32 SwiGLU kernel; the accumulators are read where the
+ * core wrote them, so the 2 * N floats of a row are never stored.  N / 2 is a
+ * multiple of 16 and K is at most 4096. */
+int rk_npu_rk3562_quant_f32_packed_swiglu(rk_npu_iommu_domain* domain, int M, int N, int K,
+                                          int weight_bits, const float* A, const float* A_scale,
+                                          const rk_npu_rk3562_quant_b* B, const float* B_scale,
+                                          float* C);
 int rk_npu_rk3562_quant_f16_packed(rk_npu_iommu_domain* domain, int M, int N, int K,
                                    int weight_bits, const uint16_t* A, const float* A_scale,
                                    const rk_npu_rk3562_quant_b* B, const float* B_scale,

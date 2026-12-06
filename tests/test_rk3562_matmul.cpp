@@ -1,6 +1,7 @@
 #include "rk_npu_rk3562.h"
 #include "../src/rk_npu_half_bits.h"
 #include "../src/rk_npu_bfloat_bits.h"
+#include "../src/rk_npu_swiglu_fp32_neon.h"
 
 #include <algorithm>
 #include <cmath>
@@ -334,6 +335,59 @@ bool ffn_case(rk_npu_iommu_domain* domain) {
                                down.data(), scales_down.data(), c.data()) || c != expected)
         return false;
     std::puts("W4A8 SwiGLU / complete FFN PASS");
+    return true;
+}
+
+bool swiglu_case(rk_npu_iommu_domain* domain) {
+    struct Shape {
+        int M, N, K;
+    };
+    // N = 48: 24 gates are not a multiple of sixteen, so the call is refused.
+    constexpr Shape shapes[] = {{1, 9728, 896}, {3, 256, 64},  {4, 256, 4096}, {5, 512, 896},
+                                {7, 48, 4096},  {33, 9728, 896}, {128, 9728, 896}};
+    for (const Shape& s : shapes) {
+        const int M = s.M, N = s.N, K = s.K, half = N / 2;
+        std::vector<int8_t> b(size_t(K) * N);
+        std::vector<float> scale_b(N), a(size_t(M) * K), plain(size_t(M) * N);
+        std::vector<float> expected(size_t(M) * half), fused(size_t(M) * half);
+        unsigned random = 4321u + unsigned(M * 7 + N);
+        for (auto& v : b) {
+            random = random * 1664525u + 1013904223u;
+            v = int8_t(int(random >> 24) % 251 - 125);
+        }
+        for (auto& v : scale_b) {
+            random = random * 1664525u + 1013904223u;
+            v = 0.002f + 0.0005f * float(random >> 28);
+        }
+        for (auto& v : a) {
+            random = random * 1664525u + 1013904223u;
+            v = float(int(random >> 20) % 4001 - 2000) / 700;
+        }
+        auto* packed = rk_npu_rk3562_quant_b_create(domain, N, K, 8, 0, 0);
+        if (!packed || rk_npu_rk3562_quant_b_upload(packed, b.data())) return false;
+        const bool refused = N == 48;
+        bool ok = !rk_npu_rk3562_quant_f32_packed(domain, M, N, K, 8, a.data(), nullptr, packed,
+                                                  scale_b.data(), plain.data());
+        const int rc = rk_npu_rk3562_quant_f32_packed_swiglu(domain, M, N, K, 8, a.data(), nullptr,
+                                                             packed, scale_b.data(), fused.data());
+        if (refused ? rc == 0 : rc != 0) ok = false;
+        // The engine's way: each row's gate and up halves, sixteen at a time,
+        // through the library's FP32 SwiGLU kernel.
+        for (int m = 0; ok && !refused && m < M; ++m)
+            for (int h = 0; h < half; h += 16) {
+                alignas(16) float gate[16], up[16];
+                std::memcpy(gate, &plain[size_t(m) * N + h], sizeof gate);
+                std::memcpy(up, &plain[size_t(m) * N + half + h], sizeof up);
+                rknpu2_matmul_open::detail::swiglu_fp32::apply16<false>(
+                    gate, up, expected.data() + size_t(m) * half + h);
+            }
+        if (ok && !refused &&
+            std::memcmp(expected.data(), fused.data(), expected.size() * sizeof(float)) != 0)
+            ok = false;
+        rk_npu_rk3562_quant_b_free(packed);
+        if (!ok) return false;
+    }
+    std::puts("W8A8 FP32 SwiGLU read in the matmul accumulators PASS");
     return true;
 }
 
@@ -696,6 +750,7 @@ int main(int argc, char** argv) {
     ok = tf32_case(domain, 4, 33, 2048, 1) && ok;
     ok = quant_cases(domain) && ok;
     ok = ffn_case(domain) && ok;
+    ok = swiglu_case(domain) && ok;
     ok = moe_case(domain, false) && ok;
     ok = moe_case(domain, true) && ok;
     ok = flatquant_case(domain, false) && ok;
