@@ -1303,9 +1303,8 @@ namespace {
  *   - the first two tasks of a submit carry the full tile setup. */
 constexpr size_t StreamTileN = 8176;
 constexpr size_t StreamSegmentK = 4096;
-/* Input blocks (64 K each) that fit six and five 32 KiB banks. */
-constexpr size_t StreamInputBlocks = 3072;
-constexpr size_t StreamNarrowBlocks = 2560;
+/* Input blocks (64 K each) that fit five 32 KiB banks. */
+constexpr size_t StreamInputBlocks = 2560;
 constexpr size_t StreamChainTasks = 64;
 constexpr size_t StreamScratchCount = 24;
 constexpr size_t StreamFullWords = 112;
@@ -1337,40 +1336,19 @@ struct StreamPlan {
     size_t command_words = 0, output_bytes = 0, input_bytes = 0;
 };
 
-/* Whether the core takes six CBUF banks of inputs for a tile of `tile_n`
- * columns and `tile_k` K, the weights starting right after them.  The vendor
- * runtime leaves six for the K lengths below from the given column-group
- * count on, and with six the core stalls the job exactly there: measured for
- * one row over every tile_n/16 from 1 to 80 and more up to 511 at every K up
- * to 4096, where five completed every one of those tiles. */
-bool stream_six(size_t tile_n, size_t tile_k) {
-    size_t from = 0;   // first column-group count that rejects six banks
-    switch (tile_k / 64) {
-        case 35: from = 11; break;
-        case 37: from = 7; break;
-        case 38: from = 6; break;
-        case 39: from = 5; break;
-        case 41: case 42: from = 4; break;
-        case 43: case 44: case 45: case 46: case 47: from = 3; break;
-        case 49: case 50: case 51: case 52: case 53: case 54: case 55:
-        case 56: case 57: case 58: case 59: case 60: case 61: case 62: case 63: from = 2; break;
-        default: break;
-    }
-    return from == 0 || tile_n / 16 < from;
-}
-
 /* CBUF banks of inputs of the tasks of one row part and K segment: 0x1018
  * takes the count in both of its bank fields and 0x1040 the bank the weights
  * start at.  Every column chunk of the row part keeps the banks of its first
  * chunk, because it reads the loaded inputs back: the vendor runtime counts
- * the whole N, not the chunk.  Up to seven banks of weights it gives the
- * inputs 8 - ceil(n * tile_k / 32768) banks for as long as they fit them;
- * more inputs, or a tile of eight banks on, take six where the core accepts
- * them and five elsewhere. */
+ * the whole N, not the chunk.  A weight tile of up to seven banks is loaded
+ * whole and leaves the inputs 8 - ceil(n * tile_k / 32768) banks.  A larger
+ * tile streams through the banks after the inputs, and three of them stream
+ * faster than the two the vendor runtime's six leave: for one row, the four
+ * projections of Qwen2.5-0.5B together take 9 percent less time and its
+ * 151936-column head 7, with identical outputs. */
 uint32_t stream_input_banks(size_t rows, size_t n, size_t tile_k) {
     const size_t banks = (n * tile_k + 32767) / 32768;
-    if (banks >= 8 || rows * tile_k > (8 - banks) * 32768)
-        return stream_six(n, tile_k) ? 6 : 5;
+    if (banks >= 8 || rows * tile_k > (8 - banks) * 32768) return 5;
     return uint32_t(8 - banks);
 }
 
@@ -1384,10 +1362,8 @@ StreamPlan make_stream_plan(size_t M, size_t N, size_t K) {
     plan.k_pad = plan.segments.back().k + plan.segments.back().tile_k;
     size_t limit = std::numeric_limits<size_t>::max();
     for (const StreamSegment& segment : plan.segments) {
-        // What the inputs of a task may fill: six banks, or five where the
-        // core rejects six.
-        const size_t blocks = stream_six(plan.n_pad, segment.tile_k) ? StreamInputBlocks : StreamNarrowBlocks;
-        limit = std::min(limit, blocks / (segment.tile_k / 64));
+        // What the inputs of a task may fill: five banks.
+        limit = std::min(limit, StreamInputBlocks / (segment.tile_k / 64));
     }
     limit = limit / 4 * 4;
     const size_t parts = (std::max(M, size_t(4)) - 1) / limit + 1;
