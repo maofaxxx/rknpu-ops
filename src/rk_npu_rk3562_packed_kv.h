@@ -59,5 +59,27 @@ private:
     Impl* impl_ = nullptr;
 };
 
+// Device-resident single-submit QK -> DPU/CNA Softmax -> PV chain for one KV group.
+// Reuses all device scratch, command buffers, and task descriptors across calls.
+class ResidentAttentionChain {
+public:
+    ResidentAttentionChain() = default;
+    ~ResidentAttentionChain();
+    ResidentAttentionChain(const ResidentAttentionChain&) = delete;
+    ResidentAttentionChain& operator=(const ResidentAttentionChain&) = delete;
+
+    // Returns RK_NPU_OK on success. Mask buffers (optional) are host-staged only
+    // when has_mask is true; otherwise the unmasked decode hot path runs with
+    // zero mask overhead.
+    int run(rk_npu_iommu_domain* domain, int rows, int keys, int dim, int value_dim,
+            const uint16_t* q_scaled_rowmajor, const PackedKv& packed_key,
+            const PackedKv& packed_value, int kv_head,
+            const uint8_t* allowed_mask, float* output_rowmajor);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 }  // namespace rknpu2_matmul_open::rk3562
 #endif

@@ -151,6 +151,7 @@ elseif(RK_NPU_SOC STREQUAL "rk3562")
   list(APPEND RK_NPU_SRCS src/rk_npu_rk3562.cpp src/rk_npu_rk3562_attention.cpp
        src/rk_npu_rk3562_linear.cpp
        src/rk_npu_rk3562_ops.cpp
+       src/rk_npu_rk3562_softmax.cpp
        src/rk_npu_rk3562_gdn.cpp
        src/rk_npu_rk3562_tsa.cpp
        src/rk_npu_dw_sep_f16.cpp)
@@ -268,6 +269,11 @@ if(RK_NPU_SOC STREQUAL "rk3562")
   target_link_libraries(test_rk3562_i8 PRIVATE rk_npu_matmul)
   add_executable(test_rk3562_matmul tests/test_rk3562_matmul.cpp)
   target_link_libraries(test_rk3562_matmul PRIVATE rk_npu_matmul)
+  add_executable(test_rk3562_lut_softmax tests/test_rk3562_lut_softmax.cpp)
+  target_link_libraries(test_rk3562_lut_softmax PRIVATE rk_npu_matmul)
+  add_executable(test_rk3562_dpu_softmax tests/test_rk3562_dpu_softmax.cpp)
+  target_include_directories(test_rk3562_dpu_softmax PRIVATE src)
+  target_link_libraries(test_rk3562_dpu_softmax PRIVATE rk_npu_matmul)
   add_executable(test_rk3562_ops tests/test_rk3562_ops.cpp)
   target_link_libraries(test_rk3562_ops PRIVATE rk_npu_matmul)
   add_executable(test_mla_packed tests/test_mla_packed.cpp)
@@ -292,6 +298,8 @@ if(RK_NPU_SOC STREQUAL "rk3562")
   target_link_libraries(bench_cache PRIVATE rk_npu_matmul)
   add_executable(bench_attention_layout tests/bench_attention_layout.cpp)
   target_link_libraries(bench_attention_layout PRIVATE rk_npu_matmul)
+  add_executable(bench_attention_lut tests/bench_attention_lut.cpp)
+  target_link_libraries(bench_attention_lut PRIVATE rk_npu_matmul)
   add_executable(bench_attention_softmax tests/bench_attention_softmax.cpp)
   target_link_libraries(bench_attention_softmax PRIVATE rk_npu_matmul)
   add_executable(bench_quant_packed tests/bench_quant_packed.cpp)

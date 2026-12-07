@@ -1,4 +1,4 @@
-﻿#include "rk_npu_rk3562_ops.h"
+#include "rk_npu_rk3562_ops.h"
 #include "rk_npu_half_bits.h"
 #include "rk_npu_internal.h"
 
@@ -479,6 +479,69 @@ extern "C" int rk_npu_rk3562_lut_exp_f16_device(
     rk_npu_iommu_domain* domain, int rows, int cols, const rk_npu_mem* a,
     const rk_npu_mem* c) {
     return lut_device_run(domain, rows, cols, a, c, nullptr, 0, 0);
+}
+
+extern "C" int rk_npu_rk3562_lut_exp_f16_chain(
+    rk_npu_iommu_domain* domain, int count, const rk_npu_mem* a,
+    const rk_npu_mem* c) try {
+    if (!domain || !domain->ctx || !a || !c || count <= 0 || count % 512 ||
+        count / 512 > 4094) return RK_NPU_ERR_PARAM;
+    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
+    const uint64_t bytes = uint64_t(count) * sizeof(uint16_t);
+    for (const auto* mem : {a, c}) {
+        if (!mem->handle || mem->ctx_id != domain->ctx->id || !mem->dma_addr ||
+            mem->dma_addr % 16 || mem->dma_addr > UINT32_MAX ||
+            bytes > (UINT64_C(1) << 32) - mem->dma_addr || mem->size < bytes)
+            return RK_NPU_ERR_PARAM;
+        if (mem->iommu_domain_id != domain->id) return RK_NPU_ERR_DOMAIN;
+    }
+    if (a->dma_addr < c->dma_addr + bytes && c->dma_addr < a->dma_addr + bytes)
+        return RK_NPU_ERR_PARAM;
+    const int tiles = count / 512;
+    ElementwiseBuffers buffers{domain->ctx};
+    const size_t words = LutPrefixWords + size_t(tiles) * LutTileWords;
+    int rc = rk_npu_mem_alloc(domain, words * sizeof(uint64_t),
+                             RK_NPU_MEM_DATA_DEFAULT, &buffers.commands);
+    if (!rc) rc = rk_npu_mem_alloc(domain, size_t(tiles + 1) * sizeof(rknpu_task),
+                                  RK_NPU_MEM_KERNEL_MAPPING, &buffers.task);
+    if (rc) return rc;
+    rc = prepare_lut_table(buffers, 16, 32, a->dma_addr, c->dma_addr,
+                           nullptr, 0, 0, domain->ctx, &buffers.task);
+    if (rc) return rc;
+    auto* commands = static_cast<uint64_t*>(buffers.commands.vaddr);
+    auto* tasks = static_cast<rknpu_task*>(buffers.task.vaddr);
+    std::memset(tasks + 1, 0, size_t(tiles) * sizeof(rknpu_task));
+    for (int i = 0; i < tiles; ++i) {
+        auto* body = commands + LutPrefixWords + size_t(i) * LutTileWords;
+        emit_lut_tile(body, 16, 32, a->dma_addr + size_t(i) * 1024,
+                       c->dma_addr + size_t(i) * 1024);
+        const bool next = i + 1 < tiles;
+        body[82] = next ? E(T_PC_REG, R_PC_BASE_ADDRESS,
+            uint32_t(buffers.commands.dma_addr +
+                (LutPrefixWords + size_t(i + 1) * LutTileWords) * sizeof(uint64_t))) : 0;
+        body[83] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, next ? 42 : 0);
+        body[84] = E(0x0041, 0x0000, 0);
+        body[85] = E(0x0081, 0x0008, 0x18);
+        tasks[i + 1].op_idx = 1;
+        tasks[i + 1].enable_mask = 0x18;
+        tasks[i + 1].int_mask = 0x300;
+        tasks[i + 1].int_clear = 0x1ffff;
+        tasks[i + 1].regcfg_amount = 82;
+        tasks[i + 1].regcmd_addr = buffers.commands.dma_addr +
+            (LutPrefixWords + size_t(i) * LutTileWords) * sizeof(uint64_t);
+    }
+    rc = rk_npu_mem_sync(domain->ctx, &buffers.commands, RK_NPU_SYNC_TO_DEVICE);
+    if (rc) return rc;
+    rknpu_submit job{};
+    job.flags = RKNPU_JOB_PC;
+    job.timeout = 500;
+    job.task_number = tiles + 1;
+    job.task_obj_addr = buffers.task.obj_addr;
+    job.subcore_task[0] = {0, uint32_t(tiles + 1)};
+    job.fence_fd = -1;
+    return ioctl(domain->ctx->fd, IOCTL_SUBMIT, &job) < 0 ? RK_NPU_ERR_SUBMIT : RK_NPU_OK;
+} catch (const std::bad_alloc&) {
+    return RK_NPU_ERR_NOMEM;
 }
 
 extern "C" int rk_npu_rk3562_lut_table_f16_device(

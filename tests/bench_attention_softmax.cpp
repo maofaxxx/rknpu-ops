@@ -1,5 +1,5 @@
 #include "rk_npu_rk3562.h"
-#include "/home/lmf/eow_android/rknpu2_head/src/rk_npu_half_bits.h"
+#include "../src/rk_npu_half_bits.h"
 
 #include <algorithm>
 #include <cmath>

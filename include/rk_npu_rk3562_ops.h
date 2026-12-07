@@ -38,6 +38,23 @@ int rk_npu_rk3562_lut_exp_f16_device(rk_npu_iommu_domain* domain, int rows,
                                     int cols, const rk_npu_mem* a,
                                     const rk_npu_mem* c);
 
+/* One-submit LUT chain for a contiguous count of FP16 elements, a positive
+ * multiple of 512 (at most 4094 tiles). Loads the table once per call.
+ * Same carrier output as lut_exp; caller owns input/output cache sync.
+ * Input and output must be disjoint, 16-byte aligned, in domain 0. */
+int rk_npu_rk3562_lut_exp_f16_chain(rk_npu_iommu_domain* domain, int count,
+                                  const rk_npu_mem* a, const rk_npu_mem* c);
+
+/* Full device-resident RK3562 DPU/CNA FP16 Softmax in one PC-chain submit.
+ * Layout is sliced NC1HWC0: [ceil(rows/16), ceil(cols/8), 16, 8] FP16.
+ * Optional mask_bias (0.0 allowed, -10000.0 masked) and mask_mul (1.0 allowed,
+ * 0.0 masked/padded) share the same layout. Outputs true FP16 probabilities
+ * in [0, 1]. Caller owns input/mask/output cache sync. */
+int rk_npu_rk3562_softmax_f16_device(
+    rk_npu_iommu_domain* domain, int rows, int cols,
+    const rk_npu_mem* input, const rk_npu_mem* mask_bias,
+    const rk_npu_mem* mask_mul, const rk_npu_mem* output);
+
 /* Experimental DPU LUT with a caller-supplied 2x513 FP16 table.  table entries
  * are stored verbatim (use float_to_half for a direct activation value).
  * offset/scale override the 0x4110/0x4068 input-affine words; pass 0/0 for the
