@@ -1,15 +1,21 @@
 #include "rk_npu_rk3562.h"
+#include "rk_npu_rk3562_ops.h"
+#include <cstring>
 #include "rk_npu_rk3562_packed_kv.h"
 #include "rk_npu_rk3562_gemm.h"
 #include "rk_npu_half_bits.h"
 #include "rk_npu_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__aarch64__)
@@ -47,6 +53,7 @@ namespace {
 using rknpu2_matmul_open::rk3562::KvTile;
 using rknpu2_matmul_open::rk3562::PackedKv;
 using rknpu2_matmul_open::rk3562::PackedGemmWorkspace;
+using rknpu2_matmul_open::rk3562::ResidentAttentionChain;
 
 #if defined(RK_NPU_ATTENTION_NEON)
 /* Range reduction x = n*ln2 + r, |r| <= ln2/2, degree-7 Taylor polynomial.
@@ -75,11 +82,73 @@ inline float32x4_t exp4(float32x4_t x) {
 #endif
 
 
+std::shared_ptr<ResidentAttentionChain> shared_dpu_chain(rk_npu_iommu_domain* domain) {
+    static std::mutex map_mutex;
+    static std::unordered_map<rk_npu_ctx*, std::weak_ptr<ResidentAttentionChain>> chains;
+    std::lock_guard<std::mutex> lock(map_mutex);
+    auto& weak = chains[domain->ctx];
+    auto sp = weak.lock();
+    if (!sp) {
+        sp = std::make_shared<ResidentAttentionChain>();
+        weak = sp;
+    }
+    return sp;
+}
+
 struct AttentionScratch {
     PackedGemmWorkspace qk, pv;
+    std::shared_ptr<ResidentAttentionChain> dpu_chain;
     std::vector<uint16_t> probs;
+    std::vector<uint16_t> grouped_q;
+    std::vector<uint8_t> grouped_mask;
     std::vector<float> scores;
+    std::vector<float> grouped_output;
 };
+
+// Experimental LUT stage; max/mask preparation and normalization remain on
+// CPU. Keep this opt-in until a fully resident stable-softmax chain is ready.
+int lut_softmax(rk_npu_iommu_domain* domain, std::vector<float>& scores,
+                std::vector<uint16_t>& probabilities, int rows, int keys) {
+    const size_t count = size_t(rows) * keys;
+    const size_t padded = (count + 511) / 512 * 512;
+    if (padded > size_t(4094) * 512) return RK_NPU_ERR_PARAM;
+    struct DeviceBuffers {
+        rk_npu_ctx* ctx;
+        rk_npu_mem input{}, output{};
+        ~DeviceBuffers() {
+            if (output.handle) rk_npu_mem_free(ctx, &output);
+            if (input.handle) rk_npu_mem_free(ctx, &input);
+        }
+    } buffers{domain->ctx};
+    int rc = rk_npu_mem_alloc(domain, padded * 2, RK_NPU_MEM_DATA_DEFAULT, &buffers.input);
+    if (!rc) rc = rk_npu_mem_alloc(domain, padded * 2, RK_NPU_MEM_DATA_DEFAULT, &buffers.output);
+    if (rc) return rc;
+    auto* input = static_cast<uint16_t*>(buffers.input.vaddr);
+    std::fill_n(input, padded, rknpu2_matmul_open::bits::float_to_half(-16.f));
+    for (size_t i = 0; i < count; ++i)
+        input[i] = rknpu2_matmul_open::bits::float_to_half(std::max(-16.f, scores[i]));
+    rc = rk_npu_mem_sync(domain->ctx, &buffers.input, RK_NPU_SYNC_TO_DEVICE);
+    if (!rc) rc = rk_npu_rk3562_lut_exp_f16_chain(domain, int(padded), &buffers.input, &buffers.output);
+    if (!rc) rc = rk_npu_mem_sync(domain->ctx, &buffers.output, RK_NPU_SYNC_FROM_DEVICE);
+    if (rc) return rc;
+    const auto* output = static_cast<const uint16_t*>(buffers.output.vaddr);
+    for (int row = 0; row < rows; ++row) {
+        const size_t base = size_t(row) * keys;
+        float sum = 0;
+        for (int k = 0; k < keys; ++k) {
+            const size_t i = base + k;
+            // -infinity denotes a masked position. Preserve exact zero and
+            // avoid assigning the LUT floor to clipped tails.
+            scores[i] = scores[i] < -16.f ? std::exp(scores[i]) :
+                std::max(0.f, (rknpu2_matmul_open::bits::half_to_float(output[i]) - 16.f) / 32640.f);
+            sum += scores[i];
+        }
+        for (int k = 0; k < keys; ++k)
+            probabilities[base + k] = rknpu2_matmul_open::bits::float_to_half(
+                sum > 0 ? scores[base + k] / sum : 0.f);
+    }
+    return RK_NPU_OK;
+}
 
 bool finite_half(const uint16_t* data, size_t count) {
     return std::all_of(data, data + count, [](uint16_t value) {
@@ -214,28 +283,135 @@ int attention(
         return RK_NPU_ERR_PARAM;
     if (scale == 0) scale = 1.0f / std::sqrt(float(dim));
 
+    // Optional wall-clock breakdown for end-to-end CPU/DPU accounting. These
+    // intervals intentionally include each operator's staging, cache sync,
+    // submit/wait and host-side conversion; kernel-only timing would hide the
+    // cost of crossing between CPU and DPU.
+    static const bool profile = std::getenv("OPEN_RKNPU2_ATTENTION_PROFILE") != nullptr;
+    enum class SoftmaxRoute { Cpu, LutHybrid, DpuResident };
+    static const SoftmaxRoute softmax_route = [] {
+        const char* value = std::getenv("OPEN_RKNPU2_RK3562_SOFTMAX");
+        if (value && std::strcmp(value, "dpu") == 0) return SoftmaxRoute::DpuResident;
+        if (value && std::strcmp(value, "lut") == 0) return SoftmaxRoute::LutHybrid;
+        return SoftmaxRoute::Cpu;
+    }();
+    const bool use_lut = (softmax_route == SoftmaxRoute::LutHybrid);
+    const bool use_dpu_chain =
+        (softmax_route == SoftmaxRoute::DpuResident) && resident &&
+        keys <= 4096 && size_t(dim) <= packed_key->tile_k();
+    using ProfileClock = std::chrono::steady_clock;
+    const auto profile_start = profile ? ProfileClock::now() : ProfileClock::time_point{};
+    uint64_t pack_ns = 0, qk_ns = 0, softmax_ns = 0, pv_ns = 0, unpack_ns = 0;
+
     AttentionScratch local;
     auto& buffers = scratch ? *scratch : local;
     auto& probs = buffers.probs;
     auto& scores = buffers.scores;
-    probs.resize(size_t(queries) * keys);
-    scores.resize(probs.size());
     const int heads_per_group = query_heads / kv_heads;
+    const size_t grouped_queries = size_t(heads_per_group) * queries;
+    if (grouped_queries > size_t(std::numeric_limits<int>::max()) ||
+        grouped_queries > PTRDIFF_MAX / size_t(dim) / sizeof(uint16_t) ||
+        grouped_queries > PTRDIFF_MAX / size_t(value_dim) / sizeof(float) ||
+        grouped_queries > PTRDIFF_MAX / size_t(keys) / sizeof(float))
+        return RK_NPU_ERR_PARAM;
+    buffers.grouped_q.resize(grouped_queries * dim);
+    probs.resize(grouped_queries * keys);
+    scores.resize(probs.size());
+    buffers.grouped_output.resize(grouped_queries * value_dim);
 
     for (int group = 0; group < kv_heads; ++group) {
         const auto* value = resident ? nullptr : v + size_t(group) * head_v;
         const auto* key = resident ? nullptr : k + size_t(group) * head_k;
 
+        // All query heads in a GQA group share the same K/V head. Pack their
+        // rows together so QK and PV each need one matrix invocation per KV
+        // group instead of one invocation per query head.
+        auto stage = profile ? ProfileClock::now() : ProfileClock::time_point{};
+        if (use_dpu_chain) {
+            for (int h = 0; h < heads_per_group; ++h) {
+                const size_t head = size_t(group * heads_per_group + h);
+                const uint16_t* src_q = q + head * head_q;
+                uint16_t* dst_q = buffers.grouped_q.data() + size_t(h) * head_q;
+                for (size_t i = 0; i < head_q; ++i)
+                    dst_q[i] = rknpu2_matmul_open::bits::float_to_half(
+                        rknpu2_matmul_open::bits::half_to_float(src_q[i]) * scale);
+            }
+            const bool has_causal_mask = (causal_offset >= 0 && int64_t(causal_offset) + queries - 1 < keys - 1) ||
+                                         (causal_offset >= 0 && int64_t(causal_offset) < keys - 1);
+            const bool has_mask = (mask != nullptr) || has_causal_mask;
+            if (has_mask) {
+                buffers.grouped_mask.resize(grouped_queries * keys);
+                if (!mask) {
+                    // Causal-only mask is identical across all heads in the GQA group.
+                    for (int t = 0; t < queries; ++t) {
+                        uint8_t* mrow = buffers.grouped_mask.data() + size_t(t) * keys;
+                        const int64_t allow = std::min<int64_t>(keys, int64_t(causal_offset) + t + 1);
+                        const size_t ok_n = allow > 0 ? size_t(allow) : 0;
+                        if (ok_n > 0) std::memset(mrow, 1, ok_n);
+                        if (ok_n < size_t(keys)) std::memset(mrow + ok_n, 0, size_t(keys) - ok_n);
+                    }
+                    const size_t head_bytes = size_t(queries) * keys;
+                    for (int h = 1; h < heads_per_group; ++h)
+                        std::memcpy(buffers.grouped_mask.data() + size_t(h) * head_bytes,
+                                    buffers.grouped_mask.data(), head_bytes);
+                } else {
+                    for (int h = 0; h < heads_per_group; ++h) {
+                        const size_t head = size_t(group * heads_per_group + h);
+                        for (int t = 0; t < queries; ++t) {
+                            uint8_t* mrow = buffers.grouped_mask.data() + (size_t(h) * queries + t) * keys;
+                            for (int s = 0; s < keys; ++s) {
+                                const bool ok = !(causal_offset >= 0 && s > int64_t(causal_offset) + t) &&
+                                                mask_allows(mask, mask_layout, head, t, s, queries, keys);
+                                mrow[s] = ok ? 1 : 0;
+                            }
+                        }
+                    }
+                }
+            }
+            if (profile) pack_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                ProfileClock::now() - stage).count();
+            stage = profile ? ProfileClock::now() : ProfileClock::time_point{};
+            if (!buffers.dpu_chain) buffers.dpu_chain = shared_dpu_chain(domain);
+            int rc = buffers.dpu_chain->run(
+                domain, int(grouped_queries), keys, dim, value_dim,
+                buffers.grouped_q.data(), *packed_key, *packed_value, first_head + group,
+                has_mask ? buffers.grouped_mask.data() : nullptr, buffers.grouped_output.data());
+            if (rc != RK_NPU_OK) return rc;
+            if (profile) softmax_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                ProfileClock::now() - stage).count();
+            stage = profile ? ProfileClock::now() : ProfileClock::time_point{};
+            for (int h = 0; h < heads_per_group; ++h) {
+                const size_t head = size_t(group * heads_per_group + h);
+                for (int t = 0; t < queries; ++t)
+                    std::copy_n(buffers.grouped_output.data() + (size_t(h) * queries + t) * value_dim,
+                                value_dim, output + (head * queries + t) * value_dim);
+            }
+            if (profile) unpack_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                ProfileClock::now() - stage).count();
+            continue;
+        }
         for (int h = 0; h < heads_per_group; ++h) {
             const size_t head = size_t(group * heads_per_group + h);
-            int rc = resident ? buffers.qk.run(domain, queries, keys, dim,
-                q + head * head_q, *packed_key, first_head + group, scores.data()) :
-                rknpu2_matmul_open::rk3562::f16f16f32_transpose_b(
-                    domain, queries, keys, dim, q + head * head_q, key, scores.data());
-            if (rc != RK_NPU_OK) return rc;
+            std::copy_n(q + head * head_q, head_q,
+                        buffers.grouped_q.data() + size_t(h) * head_q);
+        }
+        if (profile) pack_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ProfileClock::now() - stage).count();
+        stage = profile ? ProfileClock::now() : ProfileClock::time_point{};
+        int rc = resident ? buffers.qk.run(domain, int(grouped_queries), keys, dim,
+            buffers.grouped_q.data(), *packed_key, first_head + group, scores.data()) :
+            rknpu2_matmul_open::rk3562::f16f16f32_transpose_b(
+                domain, int(grouped_queries), keys, dim, buffers.grouped_q.data(), key, scores.data());
+        if (rc != RK_NPU_OK) return rc;
+        if (profile) qk_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ProfileClock::now() - stage).count();
+        stage = profile ? ProfileClock::now() : ProfileClock::time_point{};
+        for (int h = 0; h < heads_per_group; ++h) {
+            const size_t head = size_t(group * heads_per_group + h);
             for (int t = 0; t < queries; ++t) {
-                auto* row = scores.data() + size_t(t) * keys;
-                auto* probability = probs.data() + size_t(t) * keys;
+                const size_t row_index = size_t(h) * queries + t;
+                auto* row = scores.data() + row_index * keys;
+                auto* probability = probs.data() + row_index * keys;
                 float max_score = -std::numeric_limits<float>::infinity();
                 for (int s = 0; s < keys; ++s) {
                     if ((causal_offset >= 0 && s > int64_t(causal_offset) + t) ||
@@ -249,6 +425,11 @@ int attention(
                 }
                 if (!std::isfinite(max_score)) {
                     std::fill_n(probability, keys, uint16_t{0});
+                    if (use_lut) std::fill_n(row, keys, -std::numeric_limits<float>::infinity());
+                    continue;
+                }
+                if (use_lut) {
+                    for (int s = 0; s < keys; ++s) row[s] -= max_score;
                     continue;
                 }
                 float total = 0;
@@ -271,12 +452,42 @@ int attention(
                 for (int s = 0; s < keys; ++s)
                     probability[s] = rknpu2_matmul_open::bits::float_to_half(row[s] / total);
             }
-            rc = resident ? buffers.pv.run(domain, queries, value_dim, keys,
-                probs.data(), *packed_value, first_head + group, output + head * queries * value_dim) :
-                rk_npu_rk3562_f16f16f32(domain, queries, value_dim, keys, 1,
-                                          probs.data(), value, output + head * queries * value_dim);
+        }
+        if (use_lut) {
+            rc = lut_softmax(domain, scores, probs, int(grouped_queries), keys);
             if (rc != RK_NPU_OK) return rc;
         }
+        if (profile) softmax_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ProfileClock::now() - stage).count();
+        stage = profile ? ProfileClock::now() : ProfileClock::time_point{};
+        rc = resident ? buffers.pv.run(domain, int(grouped_queries), value_dim, keys,
+            probs.data(), *packed_value, first_head + group, buffers.grouped_output.data()) :
+            rk_npu_rk3562_f16f16f32(domain, int(grouped_queries), value_dim, keys, 1,
+                                      probs.data(), value, buffers.grouped_output.data());
+        if (rc != RK_NPU_OK) return rc;
+        if (profile) pv_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ProfileClock::now() - stage).count();
+        stage = profile ? ProfileClock::now() : ProfileClock::time_point{};
+        for (int h = 0; h < heads_per_group; ++h) {
+            const size_t head = size_t(group * heads_per_group + h);
+            for (int t = 0; t < queries; ++t)
+                std::copy_n(buffers.grouped_output.data() + (size_t(h) * queries + t) * value_dim,
+                            value_dim, output + (head * queries + t) * value_dim);
+        }
+        if (profile) unpack_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ProfileClock::now() - stage).count();
+    }
+    if (profile) {
+        const auto us = [](uint64_t ns) { return double(ns) / 1000.0; };
+        const auto total = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ProfileClock::now() - profile_start).count();
+        std::fprintf(stderr,
+            "attention_profile qh=%d kh=%d q=%d k=%d d=%d groups=%d softmax=%s "
+            "pack_q_us=%.1f qk_submit_and_sync_us=%.1f softmax_us=%.1f "
+            "pv_submit_and_sync_us=%.1f output_copy_us=%.1f total_us=%.1f\n",
+            query_heads, kv_heads, queries, keys, dim, kv_heads,
+            use_dpu_chain ? "dpu_resident_chain" : use_lut ? "lut_cpu_normalize" : "cpu", us(pack_ns),
+            us(qk_ns), us(softmax_ns), us(pv_ns), us(unpack_ns), us(total));
     }
     return RK_NPU_OK;
 }
