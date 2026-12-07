@@ -156,8 +156,13 @@ int rk_npu_rk3562_quant_f16(rk_npu_iommu_domain* domain, int M, int N, int K, in
 /* Resident packed quantized weights.  weight_bits=4 validates [-8,7] once at
  * upload; codes still occupy one int8_t each and use the INT8 kernel.  k_tile
  * and tile_n select the GEMM tiling (0 = default); tile_n must be a multiple
- * of 16.  A handle matches a run when N, K, weight_bits and tiling agree.
- * Each handle owns a reusable GEMM scratch chain and is not thread-safe. */
+ * of 16. Without a tiling the weights take the native layout of the NPU tile
+ * program and every run is a plain INT8 matmul. Automatic K tiling budgets
+ * for 64-row prefill blocks; larger M is split into blocks that fit the CBUF
+ * without changing packed weight strides.
+ * A handle matches a run when N, K, weight_bits and tiling agree.
+ * GEMM scratch is reused between calls on the thread that runs it; a handle
+ * is not thread-safe. */
 typedef struct rk_npu_rk3562_quant_b rk_npu_rk3562_quant_b;
 rk_npu_rk3562_quant_b* rk_npu_rk3562_quant_b_create(
     rk_npu_iommu_domain* domain, int N, int K, int weight_bits, int k_tile, int tile_n);
@@ -182,6 +187,16 @@ int rk_npu_rk3562_quant_f32_packed(rk_npu_iommu_domain* domain, int M, int N, in
                                    int weight_bits, const float* A, const float* A_scale,
                                    const rk_npu_rk3562_quant_b* B, const float* B_scale,
                                    float* C);
+/* SwiGLU of a gate_up projection: C gets M rows of N / 2 floats, each
+ * silu(gate) * up, with the gates in columns [0, N / 2) of B and the up inputs
+ * in [N / 2, N).  The values equal C of rk_npu_rk3562_quant_f32_packed followed
+ * by the library's FP32 SwiGLU kernel; the accumulators are read where the
+ * core wrote them, so the 2 * N floats of a row are never stored.  N / 2 is a
+ * multiple of 16 and K is at most 4096. */
+int rk_npu_rk3562_quant_f32_packed_swiglu(rk_npu_iommu_domain* domain, int M, int N, int K,
+                                          int weight_bits, const float* A, const float* A_scale,
+                                          const rk_npu_rk3562_quant_b* B, const float* B_scale,
+                                          float* C);
 int rk_npu_rk3562_quant_f16_packed(rk_npu_iommu_domain* domain, int M, int N, int K,
                                    int weight_bits, const uint16_t* A, const float* A_scale,
                                    const rk_npu_rk3562_quant_b* B, const float* B_scale,
