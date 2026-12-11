@@ -1,0 +1,4 @@
+#pragma once
+#define MT_BUNDLE_ADDRESS 0xa1833ec0U
+#define MT_STATE_ADDRESS 0xa1eca5c0U
+#define MT_BUNDLE_BYTES 5951232U

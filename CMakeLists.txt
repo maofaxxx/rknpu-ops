@@ -1,6 +1,33 @@
 cmake_minimum_required(VERSION 3.16)
-project(rknpu2_matmul_open LANGUAGES C CXX)
+if(RK_NPU_SOC STREQUAL "rk2118")
+  project(rknpu2_matmul_open LANGUAGES C)
+else()
+  project(rknpu2_matmul_open LANGUAGES C CXX)
+endif()
 include(CTest)
+
+# RK2118 uses a portable C model core and a separately built HiFi4 adapter.
+if(RK_NPU_SOC STREQUAL "rk2118")
+  add_library(rk_npu_rk2118 STATIC
+    src/rk_npu_rk2118_linear.c
+    src/rk_npu_rk2118_model.c
+    src/rk_npu_rk2118_conv.c
+    src/rk_npu_rk2118_attention.c
+    src/rk_npu_rk2118_lstm.c
+    src/rk_npu_rk2118_conv_transpose.c
+    src/rk_npu_rk2118_graph_tensor.c
+    src/rk_npu_rk2118_graph_compute.c)
+  target_compile_features(rk_npu_rk2118 PUBLIC c_std_99)
+  target_include_directories(rk_npu_rk2118 PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+  if(UNIX)
+    target_link_libraries(rk_npu_rk2118 PUBLIC m)
+  endif()
+  install(TARGETS rk_npu_rk2118 ARCHIVE DESTINATION lib)
+  install(FILES include/rk_npu_rk2118.h DESTINATION include)
+  return()
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,7 +64,7 @@ if(RK_NPU_ENABLE_TRACE)
 endif()
 
 set(RK_NPU_SOC "rk3588" CACHE STRING "Target Rockchip SoC")
-set_property(CACHE RK_NPU_SOC PROPERTY STRINGS rk3588 rk3562 rk356x rk3566 rk3568)
+set_property(CACHE RK_NPU_SOC PROPERTY STRINGS rk3588 rk3562 rk356x rk3566 rk3568 rk2118)
 if(NOT RK_NPU_SOC MATCHES "^(rk3588|rk3562|rk356x|rk3566|rk3568)$")
   message(FATAL_ERROR "Unsupported RK_NPU_SOC: ${RK_NPU_SOC}")
 endif()
