@@ -63,7 +63,7 @@ private:
 // Reuses all device scratch, command buffers, and task descriptors across calls.
 class ResidentAttentionChain {
 public:
-    ResidentAttentionChain() = default;
+    ResidentAttentionChain();
     ~ResidentAttentionChain();
     ResidentAttentionChain(const ResidentAttentionChain&) = delete;
     ResidentAttentionChain& operator=(const ResidentAttentionChain&) = delete;

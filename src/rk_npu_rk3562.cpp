@@ -4805,6 +4805,8 @@ struct ResidentAttentionChain::Impl {
     }
 };
 
+ResidentAttentionChain::ResidentAttentionChain() : impl_(new (std::nothrow) Impl{}) {}
+
 ResidentAttentionChain::~ResidentAttentionChain() { delete impl_; }
 
 int ResidentAttentionChain::run(rk_npu_iommu_domain* domain, int rows, int keys, int dim, int value_dim,
@@ -4866,7 +4868,6 @@ int ResidentAttentionChain::run(rk_npu_iommu_domain* domain, int rows, int keys,
     const int total_tasks = 1 + slices * tasks_per_slice;
     if (total_tasks > 4094) return RK_NPU_ERR_PARAM;
 
-    if (!impl_) impl_ = new (std::nothrow) Impl{};
     if (!impl_) return RK_NPU_ERR_NOMEM;
     std::lock_guard<std::mutex> chain_lock(impl_->mutex);
 

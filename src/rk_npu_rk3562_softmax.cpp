@@ -526,7 +526,13 @@ int Rk3562DpuSoftmaxWorkspace::run(rk_npu_iommu_domain* domain, int rows, int co
         return RK_NPU_ERR_PARAM;
     if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
 
+    constexpr int max_tasks = 4094;
+    const int tasks_per_slice = 6 + (mask_bias ? 1 : 0) + (mask_mul ? 1 : 0);
+    const int lut_tasks = load_lut ? 1 : 0;
+    if (rows > ((max_tasks - lut_tasks) / tasks_per_slice) * SoftmaxSliceRows)
+        return RK_NPU_ERR_PARAM;
     const int slices = (rows + SoftmaxSliceRows - 1) / SoftmaxSliceRows;
+    const int total_tasks = lut_tasks + slices * tasks_per_slice;
     const int cols_pad8 = align_up(cols, 8);
     const size_t slice_bytes = size_t(cols_pad8) * SoftmaxSliceRows * sizeof(uint16_t);
     const size_t total_bytes = size_t(slices) * slice_bytes;
@@ -538,10 +544,6 @@ int Rk3562DpuSoftmaxWorkspace::run(rk_npu_iommu_domain* domain, int rows, int co
         return RK_NPU_ERR_PARAM;
     if (mask_mul && !valid_dev_mem(domain, mask_mul, total_bytes))
         return RK_NPU_ERR_PARAM;
-
-    const int tasks_per_slice = 6 + (mask_bias ? 1 : 0) + (mask_mul ? 1 : 0);
-    const int total_tasks = (load_lut ? 1 : 0) + slices * tasks_per_slice;
-    if (total_tasks > 4094) return RK_NPU_ERR_PARAM;
 
     int rc = ensure(domain, slices, cols_pad8, total_tasks);
     if (rc != RK_NPU_OK) return rc;
