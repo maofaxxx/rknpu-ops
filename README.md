@@ -53,7 +53,32 @@ memory accounting and model bundle requirements.
 
 ## Build and run
 
-Use an AArch64 board with a compatible Rockchip `rknpu` DRM driver, CMake
+### RK2118
+
+The RK2118 host build produces the standalone C static library
+`librk_npu_rk2118.a`. With Python and NumPy installed, the host checks
+exercise the Conv2D and Attention paths through a software CNA simulator.
+
+```bash
+cmake -S . -B build-rk2118 -DCMAKE_BUILD_TYPE=Release -DRK_NPU_SOC=rk2118
+cmake --build build-rk2118 -j4 --target rk_npu_rk2118
+python3 tools/check_rk2118_conv2d.py
+python3 tools/check_rk2118_attention.py
+```
+
+For actual NPU execution, build HiFi4 DSP0 firmware using the Rockchip RK2118
+SDK and the Xtensa toolchain.
+
+```bash
+bash tools/build_rk2118_stream.sh "$SDK" "$XTENSA_INSTALL_PATH" build-rk2118-dsp
+```
+
+See the [RK2118 guide](docs/RK2118.md) for SDK prerequisites and the board
+validation bundle.
+
+### RK35xx
+
+For RK35xx, use an AArch64 board with a compatible Rockchip `rknpu` DRM driver, CMake
 3.16 or newer, a C++17 compiler and OpenMP. NPU tests need permission to open the
 driver's DRM device. `rk_npu_open(NULL)` discovers a render node by its driver
 name. Pass a device path explicitly if the board has multiple nodes.
