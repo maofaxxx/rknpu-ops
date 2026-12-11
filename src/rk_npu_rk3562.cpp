@@ -2,6 +2,7 @@
 #include "rk_npu_swiglu_fp32_neon.h"
 #include "rk_npu_rk3562_gemm.h"
 #include "rk_npu_rk3562_packed_kv.h"
+#include "rk_npu_rk3562_softmax.h"
 #include "rk_npu_internal.h"
 #include "rk_npu_half_bits.h"
 #include "rk_npu_bfloat_bits.h"
@@ -15,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <sys/ioctl.h>
 #include <type_traits>
 #include <vector>
 
@@ -885,12 +887,16 @@ int run_gemm(rk_npu_iommu_domain* domain, int M, int N, int K, int batches,
         tile_m = quant_resident_tile_m(tile_m, k_tile_override, tile_n);
         if (!tile_m) return RK_NPU_ERR_PARAM;
     }
+    // Wide FP16 allocates 6 CBUF banks (192 KiB) for data and 6 banks (192 KiB)
+    // for weights; larger weight tiles overflow the weight CBUF banks and race
+    // with the MAC pipeline (causing non-deterministic output corruption).
     const bool want_wide = (tile_m == TileM && tile_n == TileN && k_tile_override == 0) &&
                            !HalfOutput &&
                            std::getenv("RK_NPU_GEMM_NO_WIDE") == nullptr &&
                            precision == TilePrecision::FP16 && op == RK_NPU_FUSE_NONE &&
                            !gelu_bias && !transpose_a && !transpose_b && batches == 1 &&
-                           !scratch && K % 32 == 0 && N % 8 == 0 && N >= 256 && N <= 65535;
+                           !scratch && K % 32 == 0 && N % 8 == 0 && N >= 256 && N <= 65535 &&
+                           uint64_t(N) * uint64_t(K) * sizeof(uint16_t) <= 192u * 1024u;
     if (want_wide) {
         tile_n = size_t(N);
         const size_t chunk = std::min(MaxWideTileM, (192 * 1024) / (size_t(K) * 2));
@@ -4551,6 +4557,656 @@ int PackedGemmWorkspace::run(rk_npu_iommu_domain* domain, int M, int N, int K,
         impl_ = nullptr;
     }
     return result;
+}
+
+namespace {
+
+void emit_resident_gemm_task(uint64_t* w, int rows_m, int slice_stride, size_t tile_n, size_t tile_k,
+                             uint32_t a_dma, uint32_t b_dma, uint32_t c_dma,
+                             bool a_nc1hwc0, bool c_half_nc1hwc0) {
+    const size_t k_bytes = tile_k * sizeof(uint16_t);
+    const size_t weight_bytes = tile_n * k_bytes;
+    const uint32_t k_blocks = uint32_t(std::max<size_t>(1, k_bytes / 64));
+    uint32_t cbuf_banks = (k_blocks == 64) ? 4u : (k_blocks >= 32 ? 6u : 7u);
+    const size_t tile_bytes = size_t(slice_stride) * k_bytes + weight_bytes;
+    const uint32_t need_banks = uint32_t((tile_bytes + 32767) / 32768);
+    if (need_banks > cbuf_banks) cbuf_banks = std::min<uint32_t>(11u, need_banks);
+    // Ensure enough banks remain for weights (total 12 banks on RK3562).
+    const uint32_t weight_banks = uint32_t((weight_bytes + 32767) / 32768);
+    if (cbuf_banks + weight_banks > 12u) cbuf_banks = 12u - weight_banks;
+    const uint32_t line_grains = 512u / k_blocks;
+    const uint32_t r1010 = 0x3cu + line_grains;
+    const uint32_t m_eff = uint32_t(a_nc1hwc0 ? rows_m : slice_stride);
+
+    int i = 0;
+    w[i++] = E(T_CNA,  0x1004, 0x0000000e);
+    w[i++] = E(T_CORE, 0x3004, 0x0000000e);
+    w[i++] = E(T_CNA,  0x1038, 0x00000008);
+    w[i++] = E(T_DPU,  0x4004, 0x0000000e);
+    w[i++] = E(T_CNA,  0x100c, a_nc1hwc0 ? 0x10200120u : 0x30200120u);
+    w[i++] = E(T_CNA,  0x1010, r1010);
+    w[i++] = E(T_CNA,  0x1014, 0x00000009);
+    w[i++] = E(T_CNA,  0x1018, 0x00180000u | (cbuf_banks << 8) | cbuf_banks);
+    w[i++] = E(T_CNA,  0x101c, uint32_t(weight_bytes));
+    w[i++] = E(T_CNA,  0x1020, 0x20000000u | uint32_t(k_bytes));
+    w[i++] = E(T_CNA,  0x1024, 0x01010000u | uint32_t(tile_n));
+    w[i++] = E(T_CNA,  0x1028, uint32_t(tile_k));
+    w[i++] = E(T_CNA,  0x102c, 0x00010000u | m_eff);
+    w[i++] = E(T_CNA,  0x1030, 0x00000001);
+    w[i++] = E(T_CNA,  0x1034, m_eff);
+    w[i++] = E(T_CNA,  0x1038, 0x00000008);
+    w[i++] = E(T_CNA,  0x103c, k_blocks << 16);
+    w[i++] = E(T_CNA,  0x1040, cbuf_banks << 25);
+    w[i++] = E(T_CNA,  0x1044, 0x00010000u | k_blocks);
+    w[i++] = E(T_CNA,  0x1048, 0x0000000b);
+    w[i++] = E(T_CNA,  0x104c, 0x00010001);
+    w[i++] = E(T_CNA,  0x1050, 0x00010001);
+    for (uint32_t r : {0x1054u, 0x1058u, 0x105cu, 0x1060u, 0x1064u, 0x1068u}) w[i++] = E(T_CNA, r, 0);
+    w[i++] = E(T_CNA,  0x106c, 0x00000020);
+    w[i++] = E(T_CNA,  0x1070, 0);
+    w[i++] = E(T_CNA,  0x1074, 0);
+    w[i++] = E(T_CNA,  0x1078, 0x00010000u | m_eff);
+    w[i++] = E(T_CNA,  0x107c, uint32_t(tile_k));
+    w[i++] = E(T_CNA,  0x1080, 0);
+    w[i++] = E(T_CNA,  0x1084, 0);
+    w[i++] = E(T_CNA,  0x1088, a_dma);
+    w[i++] = E(T_CNA,  0x108c, a_nc1hwc0 ? 0x000f400fu : (((m_eff - 1u) << 16) | 0x400fu));
+    w[i++] = E(T_CNA,  0x1090, a_nc1hwc0 ? 0x00000004u : uint32_t(k_bytes / 16));
+    w[i++] = E(T_CNA,  0x1094, a_nc1hwc0 ? uint32_t(slice_stride) : 1u);
+    w[i++] = E(T_CNA,  0x1098, uint32_t(slice_stride));
+    w[i++] = E(T_CNA,  0x1100, 0);
+    w[i++] = E(T_CNA,  0x1104, 0);
+    w[i++] = E(T_CNA,  0x1110, b_dma);
+    w[i++] = E(T_CNA,  0x1140, 0);
+    w[i++] = E(T_CNA,  0x1144, 0);
+    w[i++] = E(T_CNA,  0x118c, 0);
+    w[i++] = E(T_CORE, 0x3018, 0x00000200);
+    w[i++] = E(T_CORE, 0x301c, (m_eff - 1u) << 16);
+    w[i++] = E(T_CORE, 0x3020, uint32_t(tile_n - 1));
+    w[i++] = E(T_CORE, 0x3024, 0);
+    w[i++] = E(T_DPU,  0x400c, 0x000001e4);
+    w[i++] = E(T_DPU,  0x4010, c_half_nc1hwc0 ? 0x40000002u : 0xa0000002u);
+    w[i++] = E(T_DPU,  0x4014, 0);
+    w[i++] = E(T_DPU,  0x4018, c_dma);
+    w[i++] = E(T_DPU,  0x401c, c_half_nc1hwc0 ? uint32_t(slice_stride) : 1u);
+    w[i++] = E(T_DPU,  0x4020, 0);
+    w[i++] = E(T_DPU,  0x4024, m_eff - 1u);
+    w[i++] = E(T_DPU,  0x4028, c_half_nc1hwc0 ? 0u : uint32_t(tile_n / 4 - 1));
+    w[i++] = E(T_DPU,  0x402c, uint32_t(tile_n - 1));
+    w[i++] = E(T_DPU,  0x4030, (uint32_t(tile_n - 1) << 16) | 1u);
+    w[i++] = E(T_DPU,  0x4034, (m_eff - 1u) << 16);
+    w[i++] = E(T_DPU,  0x4038, 0x00000053);
+    w[i++] = E(T_DPU,  0x403c, 0);
+    w[i++] = E(T_DPU,  0x4040, 0);
+    w[i++] = E(T_DPU,  0x4044, 0);
+    w[i++] = E(T_DPU,  0x4048, 0x80000000);
+    w[i++] = E(T_DPU,  0x404c, 0x7fffffff);
+    w[i++] = E(T_DPU,  0x4050, c_half_nc1hwc0 ? 0x00000002u : 0x00000126u);
+    w[i++] = E(T_DPU,  0x4054, 0);
+    w[i++] = E(T_DPU,  0x4058, 0x80000000);
+    w[i++] = E(T_DPU,  0x405c, 0x7fffffff);
+    w[i++] = E(T_DPU,  0x4060, 0x00000013);
+    w[i++] = E(T_DPU,  0x4064, 0);
+    w[i++] = E(T_DPU,  0x4068, 0);
+    w[i++] = E(T_DPU,  0x406c, 0x80000000);
+    w[i++] = E(T_DPU,  0x4070, 0x7fffffff);
+    w[i++] = E(T_DPU,  0x4074, 0x80000000);
+    w[i++] = E(T_DPU,  0x4078, 0x7fffffff);
+    w[i++] = E(T_DPU,  0x407c, 0x010041c1);
+    w[i++] = E(T_DPU,  0x4080, 0);
+    w[i++] = E(T_DPU,  0x4084, 0x00000001);
+    w[i++] = E(T_DPU,  0x4088, 0x80000000);
+    w[i++] = E(T_DPU,  0x408c, 0x7fffffff);
+    for (uint32_t r = 0x4090; r <= 0x40a0; r += 4) w[i++] = E(T_DPU, r, 0);
+    w[i++] = E(T_DPU,  0x40a4, 0x80000000);
+    w[i++] = E(T_DPU,  0x40a8, 0x7fffffff);
+    w[i++] = E(T_DPU,  0x40ac, 0);
+    w[i++] = E(T_DPU,  0x40b0, c_half_nc1hwc0 ? 0x00010001u : 1u);
+    w[i++] = E(T_DPU,  0x40b4, 0);
+    w[i++] = E(T_DPU,  0x40b8, c_half_nc1hwc0 ? uint32_t(slice_stride) : 2u);
+    w[i++] = E(T_DPU,  0x40bc, 0);
+    w[i++] = E(T_DPU,  0x40c0, 0x04440102);
+    w[i++] = E(T_DPU,  0x40c8, 0);
+    w[i++] = E(T_DPU,  0x40cc, 0);
+    for (uint32_t r = 0x4100; r <= 0x412c; r += 4) w[i++] = E(T_DPU, r, 0);
+    w[i++] = E(0x0401, 0x8028, 0x0000000c);
+    w[i++] = E(0x0401, 0x802c, 0xffffffff);
+    // Total i == 112 words.
+}
+
+static int sync_range(rk_npu_ctx* ctx, const rk_npu_mem& mem, size_t offset, size_t bytes, rk_npu_sync_dir dir) {
+    if (bytes == 0) return RK_NPU_OK;
+    const size_t off = offset & ~size_t(63);
+    const size_t end = std::min<size_t>(mem.size, ((offset + bytes + 63u) & ~size_t(63)));
+    if (end <= off) return RK_NPU_OK;
+    rk_npu_mem view{};
+    int rc = rk_npu_mem_view(&mem, off, end - off, &view);
+    if (rc != RK_NPU_OK) return rc;
+    return rk_npu_mem_sync(ctx, &view, dir);
+}
+
+static size_t grow_alloc_bytes(size_t need, size_t cap, size_t min_cap = 4096) {
+    if (need <= cap) return cap;
+    const size_t grown = std::max({need, min_cap, cap + cap / 2});
+    return (grown + 4095u) & ~size_t(4095);
+}
+
+}  // namespace
+
+struct ResidentAttentionChain::Impl {
+    std::mutex mutex;
+    rk_npu_ctx* ctx = nullptr;
+    rk_npu_mem q_dev{};
+    rk_npu_mem scores_dev{};
+    rk_npu_mem probs_dev{};
+    rk_npu_mem scratch_a{};
+    rk_npu_mem scratch_b{};
+    rk_npu_mem scratch_s{};
+    rk_npu_mem mask_bias{};
+    rk_npu_mem mask_mul{};
+    rk_npu_mem ones_w{};
+    rk_npu_mem pv_out{};
+    rk_npu_mem commands{};
+    rk_npu_mem tasks{};
+    size_t q_cap = 0, slice_cap = 0, mask_cap = 0, weight_cap = 0, pv_cap = 0, cmd_cap = 0;
+    int tasks_cap = 0;
+    int last_keys = 0;
+    int last_slice_rows = 0;
+    bool unmasked_mode = false;
+    int unmasked_slice_rows = 0;
+    int unmasked_filled_surfs = 0;
+    int unmasked_dirty_surf = -1;
+    int unmasked_cached_keys = -1;
+
+    ~Impl() {
+        if (!ctx) return;
+        for (auto* m : {&tasks, &commands, &pv_out, &ones_w, &mask_mul, &mask_bias,
+                        &scratch_s, &scratch_b, &scratch_a, &probs_dev, &scores_dev, &q_dev})
+            if (m->handle) rk_npu_mem_free(ctx, m);
+    }
+
+    int ensure(rk_npu_iommu_domain* dom, size_t q_bytes, size_t slice_bytes, size_t mask_bytes,
+               size_t weight_bytes, size_t pv_bytes, size_t cmd_words, int ntasks) {
+        if (ctx && ctx != dom->ctx) return RK_NPU_ERR_DOMAIN;
+        ctx = dom->ctx;
+        auto realloc_if = [&](rk_npu_mem& m, size_t& cap, size_t need, uint32_t flags, bool zero, size_t min_cap) -> int {
+            if (need <= cap) return RK_NPU_OK;
+            const size_t alloc_sz = grow_alloc_bytes(need, cap, min_cap);
+            if (m.handle) rk_npu_mem_free(ctx, &m);
+            m = {};
+            int rc = rk_npu_mem_alloc(dom, alloc_sz, flags, &m);
+            if (rc) { cap = 0; return rc; }
+            if (zero) {
+                std::memset(m.vaddr, 0, alloc_sz);
+                if (flags == RK_NPU_MEM_DATA_DEFAULT) rk_npu_mem_sync(ctx, &m, RK_NPU_SYNC_TO_DEVICE);
+            }
+            cap = alloc_sz;
+            return RK_NPU_OK;
+        };
+        int rc = realloc_if(q_dev, q_cap, q_bytes, RK_NPU_MEM_DATA_DEFAULT, false, 4096);
+        if (!rc && slice_bytes > slice_cap) {
+            const size_t alloc_sz = grow_alloc_bytes(slice_bytes, slice_cap, 65536);
+            if (scores_dev.handle) rk_npu_mem_free(ctx, &scores_dev);
+            if (probs_dev.handle) rk_npu_mem_free(ctx, &probs_dev);
+            if (scratch_a.handle) rk_npu_mem_free(ctx, &scratch_a);
+            if (scratch_b.handle) rk_npu_mem_free(ctx, &scratch_b);
+            scores_dev = {}; probs_dev = {}; scratch_a = {}; scratch_b = {};
+            rc = rk_npu_mem_alloc(dom, alloc_sz, RK_NPU_MEM_DATA_DEFAULT, &scores_dev);
+            if (!rc) rc = rk_npu_mem_alloc(dom, alloc_sz, RK_NPU_MEM_DATA_DEFAULT, &probs_dev);
+            if (!rc) rc = rk_npu_mem_alloc(dom, alloc_sz, RK_NPU_MEM_DATA_DEFAULT, &scratch_a);
+            if (!rc) rc = rk_npu_mem_alloc(dom, alloc_sz, RK_NPU_MEM_DATA_DEFAULT, &scratch_b);
+            if (!rc) {
+                for (auto* m : {&scores_dev, &probs_dev, &scratch_a, &scratch_b}) {
+                    std::memset(m->vaddr, 0, alloc_sz);
+                    rk_npu_mem_sync(ctx, m, RK_NPU_SYNC_TO_DEVICE);
+                }
+                slice_cap = alloc_sz;
+            } else {
+                slice_cap = 0;
+            }
+        }
+        if (!rc && !scratch_s.handle)
+            rc = rk_npu_mem_alloc(dom, 16384, RK_NPU_MEM_DATA_DEFAULT, &scratch_s);
+        if (!rc && mask_bytes > mask_cap) {
+            const size_t alloc_sz = grow_alloc_bytes(mask_bytes, mask_cap, 65536);
+            if (mask_bias.handle) rk_npu_mem_free(ctx, &mask_bias);
+            if (mask_mul.handle) rk_npu_mem_free(ctx, &mask_mul);
+            mask_bias = {}; mask_mul = {};
+            rc = rk_npu_mem_alloc(dom, alloc_sz, RK_NPU_MEM_DATA_DEFAULT, &mask_bias);
+            if (!rc) rc = rk_npu_mem_alloc(dom, alloc_sz, RK_NPU_MEM_DATA_DEFAULT, &mask_mul);
+            mask_cap = rc ? 0 : alloc_sz;
+            unmasked_mode = false;
+            unmasked_filled_surfs = 0;
+            unmasked_dirty_surf = -1;
+            unmasked_cached_keys = -1;
+        }
+        if (!rc && weight_bytes > weight_cap) {
+            const size_t alloc_sz = grow_alloc_bytes(weight_bytes, weight_cap, 32768);
+            if (ones_w.handle) rk_npu_mem_free(ctx, &ones_w);
+            ones_w = {};
+            rc = rk_npu_mem_alloc(dom, alloc_sz, RK_NPU_MEM_DATA_DEFAULT, &ones_w);
+            if (!rc) {
+                std::fill_n(static_cast<uint16_t*>(ones_w.vaddr), alloc_sz / 2,
+                            rknpu2_matmul_open::bits::float_to_half(1.0f));
+                rc = rk_npu_mem_sync(ctx, &ones_w, RK_NPU_SYNC_TO_DEVICE);
+            }
+            weight_cap = rc ? 0 : alloc_sz;
+        }
+        if (!rc) rc = realloc_if(pv_out, pv_cap, pv_bytes, RK_NPU_MEM_DATA_DEFAULT, false, 16384);
+        if (!rc) rc = realloc_if(commands, cmd_cap, cmd_words * sizeof(uint64_t), RK_NPU_MEM_DATA_DEFAULT, false, 65536);
+        if (!rc && ntasks > tasks_cap) {
+            const int alloc_tasks = std::max({ntasks, 64, tasks_cap + tasks_cap / 2});
+            if (tasks.handle) rk_npu_mem_free(ctx, &tasks);
+            tasks = {};
+            rc = rk_npu_mem_alloc(dom, size_t(alloc_tasks) * sizeof(rknpu_task), RK_NPU_MEM_KERNEL_MAPPING, &tasks);
+            tasks_cap = rc ? 0 : alloc_tasks;
+        }
+        return rc;
+    }
+};
+
+ResidentAttentionChain::~ResidentAttentionChain() { delete impl_; }
+
+int ResidentAttentionChain::run(rk_npu_iommu_domain* domain, int rows, int keys, int dim, int value_dim,
+                                const uint16_t* q_scaled_rowmajor, const PackedKv& packed_key,
+                                const PackedKv& packed_value, int kv_head,
+                                const uint8_t* allowed_mask, float* output_rowmajor) {
+    if (!domain || !domain->ctx || rows <= 0 || keys <= 0 || keys > SoftmaxMaxCols ||
+        dim <= 0 || value_dim <= 0 || !q_scaled_rowmajor || !output_rowmajor)
+        return RK_NPU_ERR_PARAM;
+    if (domain->id != 0) return RK_NPU_ERR_DOMAIN;
+    if (!packed_key.matches(domain, kv_head, keys, dim) ||
+        !packed_value.matches(domain, kv_head, value_dim, keys))
+        return RK_NPU_ERR_PARAM;
+
+    const size_t qk_tile_n = packed_key.tile_n();
+    const size_t qk_tile_k = packed_key.tile_k();
+    const size_t pv_tile_n = packed_value.tile_n();
+    const size_t pv_tile_k = packed_value.tile_k();
+    // Single-reduction QK (true for all wide KV caches with dim <= 256).
+    if (size_t(dim) > qk_tile_k) return RK_NPU_ERR_PARAM;
+
+    static const int max_slice_rows = [] {
+        if (const char* v = std::getenv("OPEN_RKNPU2_RK3562_SLICE_ROWS")) {
+            int n = std::atoi(v);
+            if (n == 16 || n == 32 || n == 64 || n == 128) return n;
+        }
+        return 64;
+    }();
+    // Keep CNA row_sum8 input within its 7-bank (224 KiB) CBUF budget (5 banks = 160 KiB when K > 2048).
+    const int k_pad32 = align_up(keys, 32);
+    const size_t sum_cbuf_bytes = (k_pad32 > 2048) ? (160u * 1024u) : (224u * 1024u);
+    const int cbuf_max_rows = std::max(16, int(sum_cbuf_bytes / (size_t(k_pad32) * sizeof(uint16_t))));
+    int slice_rows = SoftmaxSliceRows;
+    if (rows > 16) {
+        int want = (rows <= 32) ? 32 : 64;
+        want = std::min({want, max_slice_rows, cbuf_max_rows});
+        slice_rows = (want >= 64) ? 64 : (want >= 32 ? 32 : 16);
+    }
+
+    const int slices = (rows + slice_rows - 1) / slice_rows;
+    const size_t qk_n_tiles = (size_t(keys) + qk_tile_n - 1) / qk_tile_n;
+    const size_t pv_n_tiles = (size_t(value_dim) + pv_tile_n - 1) / pv_tile_n;
+    const size_t pv_k_tiles = (size_t(keys) + pv_tile_k - 1) / pv_tile_k;
+    const int keys_pad_qk = int(qk_n_tiles * qk_tile_n);
+    const int keys_pad_pv = int(pv_k_tiles * pv_tile_k);
+    const int keys_pad = std::max({align_up(keys, 32), keys_pad_qk, keys_pad_pv});
+
+    const bool need_mask = (allowed_mask != nullptr) || (keys % 8 != 0);
+    const size_t q_slice_bytes = size_t(slice_rows) * qk_tile_k * sizeof(uint16_t);
+    const size_t q_total_bytes = size_t(slices) * q_slice_bytes;
+    const size_t slice_bytes = size_t(keys_pad) * size_t(slice_rows) * sizeof(uint16_t);
+    const size_t mask_total_bytes = need_mask ? size_t(slices) * slice_bytes : 0;
+    const size_t weight_bytes = std::max<size_t>(4096, size_t(8) * size_t(align_up(keys, 32)) * sizeof(uint16_t));
+    const size_t pv_tile_elems = size_t(slice_rows) * pv_tile_n;
+    const size_t pv_slice_tiles = pv_n_tiles * pv_k_tiles;
+    const size_t pv_total_bytes = size_t(slices) * pv_slice_tiles * pv_tile_elems * sizeof(float);
+
+    const int tasks_per_slice = int(qk_n_tiles) + 6 + (need_mask ? 2 : 0) + int(pv_slice_tiles);
+    const int total_tasks = 1 + slices * tasks_per_slice;
+    if (total_tasks > 4094) return RK_NPU_ERR_PARAM;
+
+    if (!impl_) impl_ = new (std::nothrow) Impl{};
+    if (!impl_) return RK_NPU_ERR_NOMEM;
+    std::lock_guard<std::mutex> chain_lock(impl_->mutex);
+
+    const size_t cmd_words = 1120 + size_t(total_tasks) * 128;
+    int rc = impl_->ensure(domain, q_total_bytes, slice_bytes, mask_total_bytes,
+                           weight_bytes, pv_total_bytes, cmd_words, total_tasks);
+    if (rc != RK_NPU_OK) return rc;
+
+    // If keys shrank or slice_rows changed, zero probs_dev tail so PV K-tile padding never sees stale data.
+    if (keys < impl_->last_keys || slice_rows != impl_->last_slice_rows) {
+        std::memset(impl_->probs_dev.vaddr, 0, slice_bytes);
+        sync_range(impl_->ctx, impl_->probs_dev, 0, slice_bytes, RK_NPU_SYNC_TO_DEVICE);
+    }
+    impl_->last_keys = keys;
+    impl_->last_slice_rows = slice_rows;
+
+    // Stage Q (tiny: rows * dim FP16s)
+    auto* q_dst = static_cast<uint16_t*>(impl_->q_dev.vaddr);
+    for (int s = 0; s < slices; ++s) {
+        const int r0 = s * slice_rows;
+        const int slice_r = std::min(slice_rows, rows - r0);
+        auto* q_slice = q_dst + size_t(s) * size_t(slice_rows) * qk_tile_k;
+        for (int r = 0; r < slice_r; ++r) {
+            std::copy_n(q_scaled_rowmajor + size_t(r0 + r) * dim, dim, q_slice + size_t(r) * qk_tile_k);
+            if (size_t(dim) < qk_tile_k)
+                std::fill(q_slice + size_t(r) * qk_tile_k + dim,
+                          q_slice + size_t(r + 1) * qk_tile_k, uint16_t(0));
+        }
+        if (slice_r < slice_rows)
+            std::fill(q_slice + size_t(slice_r) * qk_tile_k,
+                      q_slice + size_t(slice_rows) * qk_tile_k, uint16_t(0));
+    }
+    rc = sync_range(impl_->ctx, impl_->q_dev, 0, q_total_bytes, RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+
+    // Stage mask buffers only when masking or non-multiple-of-8 keys are present.
+    std::vector<uint8_t> row_all_masked;
+    if (need_mask) {
+        const uint16_t h_zero = 0;
+        const uint16_t h_one = rknpu2_matmul_open::bits::float_to_half(1.0f);
+        const uint16_t h_bias = rknpu2_matmul_open::bits::float_to_half(SoftmaxMaskBias);
+        auto* pmb = static_cast<uint16_t*>(impl_->mask_bias.vaddr);
+        auto* pmm = static_cast<uint16_t*>(impl_->mask_mul.vaddr);
+        const size_t kSurfElems = size_t(slice_rows) * 8;
+        const size_t kSurfBytes = kSurfElems * sizeof(uint16_t);
+        const int full_surfs = keys / 8;
+        const int rem = keys % 8;
+
+        if (!allowed_mask && slices == 1) {
+            if (impl_->unmasked_mode && impl_->unmasked_slice_rows != slice_rows)
+                impl_->unmasked_mode = false;
+            if (!(impl_->unmasked_mode && impl_->unmasked_cached_keys == keys)) {
+                int min_surf = full_surfs;
+                int max_surf = full_surfs;
+                if (!impl_->unmasked_mode) {
+                    if (full_surfs > 0) {
+                        std::memset(pmb, 0, size_t(full_surfs) * kSurfBytes);
+                        std::fill_n(pmm, size_t(full_surfs) * kSurfElems, h_one);
+                        min_surf = 0;
+                    }
+                    impl_->unmasked_filled_surfs = full_surfs;
+                } else {
+                    if (impl_->unmasked_dirty_surf >= 0 && impl_->unmasked_dirty_surf < full_surfs) {
+                        const size_t ds = size_t(impl_->unmasked_dirty_surf);
+                        std::memset(pmb + ds * kSurfElems, 0, kSurfBytes);
+                        std::fill_n(pmm + ds * kSurfElems, kSurfElems, h_one);
+                        min_surf = std::min(min_surf, impl_->unmasked_dirty_surf);
+                        max_surf = std::max(max_surf, impl_->unmasked_dirty_surf);
+                    }
+                    if (full_surfs > impl_->unmasked_filled_surfs) {
+                        const size_t s0 = size_t(impl_->unmasked_filled_surfs);
+                        const size_t cnt = size_t(full_surfs - impl_->unmasked_filled_surfs);
+                        std::memset(pmb + s0 * kSurfElems, 0, cnt * kSurfBytes);
+                        std::fill_n(pmm + s0 * kSurfElems, cnt * kSurfElems, h_one);
+                        min_surf = std::min(min_surf, impl_->unmasked_filled_surfs);
+                        impl_->unmasked_filled_surfs = full_surfs;
+                    }
+                }
+                uint16_t* mb_p = pmb + size_t(full_surfs) * kSurfElems;
+                uint16_t* mm_p = pmm + size_t(full_surfs) * kSurfElems;
+                for (int r = 0; r < slice_rows; ++r) {
+                    for (int c = 0; c < rem; ++c) {
+                        mb_p[r * 8 + c] = h_zero;
+                        mm_p[r * 8 + c] = h_one;
+                    }
+                    for (int c = rem; c < 8; ++c) {
+                        mb_p[r * 8 + c] = h_bias;
+                        mm_p[r * 8 + c] = h_zero;
+                    }
+                }
+                impl_->unmasked_mode = true;
+                impl_->unmasked_slice_rows = slice_rows;
+                impl_->unmasked_dirty_surf = full_surfs;
+                impl_->unmasked_cached_keys = keys;
+                const size_t sync_off = size_t(min_surf) * kSurfBytes;
+                const size_t sync_len = size_t(max_surf - min_surf + 1) * kSurfBytes;
+                rc = sync_range(impl_->ctx, impl_->mask_bias, sync_off, sync_len, RK_NPU_SYNC_TO_DEVICE);
+                if (!rc) rc = sync_range(impl_->ctx, impl_->mask_mul, sync_off, sync_len, RK_NPU_SYNC_TO_DEVICE);
+                if (rc != RK_NPU_OK) return rc;
+            }
+        } else {
+            impl_->unmasked_mode = false;
+            impl_->unmasked_slice_rows = 0;
+            impl_->unmasked_filled_surfs = 0;
+            impl_->unmasked_dirty_surf = -1;
+            impl_->unmasked_cached_keys = -1;
+            row_all_masked.assign(size_t(rows), 1);
+            const uint64_t h_one64 = uint64_t(h_one) | (uint64_t(h_one) << 16) |
+                                     (uint64_t(h_one) << 32) | (uint64_t(h_one) << 48);
+            const uint64_t h_bias64 = uint64_t(h_bias) | (uint64_t(h_bias) << 16) |
+                                      (uint64_t(h_bias) << 32) | (uint64_t(h_bias) << 48);
+            const int total_surfs = (keys + 7) / 8;
+            for (int s = 0; s < slices; ++s) {
+                const int r0 = s * slice_rows;
+                const int slice_r = std::min(slice_rows, rows - r0);
+                auto* mb_s = pmb + size_t(s) * (slice_bytes / 2);
+                auto* mm_s = pmm + size_t(s) * (slice_bytes / 2);
+                if (!allowed_mask) {
+                    if (full_surfs > 0) {
+                        std::memset(mb_s, 0, size_t(full_surfs) * kSurfBytes);
+                        std::fill_n(mm_s, size_t(full_surfs) * kSurfElems, h_one);
+                    }
+                    if (rem > 0) {
+                        uint16_t* mb_p = mb_s + size_t(full_surfs) * kSurfElems;
+                        uint16_t* mm_p = mm_s + size_t(full_surfs) * kSurfElems;
+                        for (int r = 0; r < slice_rows; ++r) {
+                            for (int c = 0; c < rem; ++c) { mb_p[r * 8 + c] = h_zero; mm_p[r * 8 + c] = h_one; }
+                            for (int c = rem; c < 8; ++c) { mb_p[r * 8 + c] = h_bias; mm_p[r * 8 + c] = h_zero; }
+                        }
+                    }
+                    for (int r = 0; r < slice_r; ++r) row_all_masked[size_t(r0 + r)] = 0;
+                    continue;
+                }
+                for (int r = 0; r < slice_r; ++r) {
+                    const uint8_t* mrow = allowed_mask + size_t(r0 + r) * keys;
+                    bool any_ok = false;
+                    for (int sf = 0; sf < full_surfs; ++sf) {
+                        uint64_t m8 = 0;
+                        std::memcpy(&m8, mrow + sf * 8, 8);
+                        uint16_t* mb_e = mb_s + size_t(sf) * kSurfElems + size_t(r) * 8;
+                        uint16_t* mm_e = mm_s + size_t(sf) * kSurfElems + size_t(r) * 8;
+                        if (m8 == 0x0101010101010101ULL) {
+                            any_ok = true;
+                            std::memset(mb_e, 0, 16);
+                            auto* mm64 = reinterpret_cast<uint64_t*>(mm_e);
+                            mm64[0] = h_one64; mm64[1] = h_one64;
+                        } else if (m8 == 0) {
+                            auto* mb64 = reinterpret_cast<uint64_t*>(mb_e);
+                            mb64[0] = h_bias64; mb64[1] = h_bias64;
+                            std::memset(mm_e, 0, 16);
+                        } else {
+                            for (int c = 0; c < 8; ++c) {
+                                if (mrow[sf * 8 + c]) { any_ok = true; mb_e[c] = h_zero; mm_e[c] = h_one; }
+                                else { mb_e[c] = h_bias; mm_e[c] = h_zero; }
+                            }
+                        }
+                    }
+                    if (rem > 0) {
+                        uint16_t* mb_e = mb_s + size_t(full_surfs) * kSurfElems + size_t(r) * 8;
+                        uint16_t* mm_e = mm_s + size_t(full_surfs) * kSurfElems + size_t(r) * 8;
+                        for (int c = 0; c < rem; ++c) {
+                            if (mrow[full_surfs * 8 + c]) { any_ok = true; mb_e[c] = h_zero; mm_e[c] = h_one; }
+                            else { mb_e[c] = h_bias; mm_e[c] = h_zero; }
+                        }
+                        for (int c = rem; c < 8; ++c) { mb_e[c] = h_bias; mm_e[c] = h_zero; }
+                    }
+                    row_all_masked[size_t(r0 + r)] = any_ok ? 0 : 1;
+                    if (!any_ok) {
+                        mb_s[size_t(r) * 8] = h_zero;
+                        mm_s[size_t(r) * 8] = h_one;
+                    }
+                }
+                for (int r = slice_r; r < slice_rows; ++r) {
+                    for (int sf = 0; sf < total_surfs; ++sf) {
+                        uint16_t* mb_e = mb_s + size_t(sf) * kSurfElems + size_t(r) * 8;
+                        uint16_t* mm_e = mm_s + size_t(sf) * kSurfElems + size_t(r) * 8;
+                        auto* mb64 = reinterpret_cast<uint64_t*>(mb_e);
+                        mb64[0] = h_bias64; mb64[1] = h_bias64;
+                        std::memset(mm_e, 0, 16);
+                    }
+                }
+            }
+            rc = sync_range(impl_->ctx, impl_->mask_bias, 0, mask_total_bytes, RK_NPU_SYNC_TO_DEVICE);
+            if (!rc) rc = sync_range(impl_->ctx, impl_->mask_mul, 0, mask_total_bytes, RK_NPU_SYNC_TO_DEVICE);
+            if (rc != RK_NPU_OK) return rc;
+        }
+    }
+
+    // Build ONE single PC-chain: LUT load + per-slice (QK -> Softmax -> PV)
+    auto* cmd = static_cast<uint64_t*>(impl_->commands.vaddr);
+    auto* tasks = static_cast<rknpu_task*>(impl_->tasks.vaddr);
+    std::memset(tasks, 0, size_t(total_tasks) * sizeof(rknpu_task));
+
+    const uint32_t max_raw_dma = uint32_t(impl_->scratch_s.dma_addr + 0x0000);
+    const uint32_t max_1s_dma  = uint32_t(impl_->scratch_s.dma_addr + 0x1000);
+    const uint32_t sum_1s_dma  = uint32_t(impl_->scratch_s.dma_addr + 0x2000);
+    const uint32_t dummy_dma   = uint32_t(impl_->scratch_s.dma_addr + 0x3000);
+    const uint32_t scores_dma  = uint32_t(impl_->scores_dev.dma_addr);
+    const uint32_t probs_dma   = uint32_t(impl_->probs_dev.dma_addr);
+    const uint32_t a_dma       = uint32_t(impl_->scratch_a.dma_addr);
+    const uint32_t b_dma       = uint32_t(impl_->scratch_b.dma_addr);
+    const uint32_t ones_dma    = uint32_t(impl_->ones_w.dma_addr);
+
+    struct TaskSpan { size_t word_off; int body_words; uint32_t enable_mask; };
+    std::vector<TaskSpan> spans;
+    spans.reserve(size_t(total_tasks));
+    size_t cursor = 0;
+
+    auto push_task = [&](int body_words, uint32_t enable_mask) -> uint64_t* {
+        spans.push_back({cursor, body_words, enable_mask});
+        uint64_t* ptr = cmd + cursor;
+        cursor += size_t(align_up(body_words + 4, 16));
+        return ptr;
+    };
+
+    emit_rk3562_dpu_lut_load_q15_exp(push_task(1110, 0x18), dummy_dma);
+
+    for (int s = 0; s < slices; ++s) {
+        const int slice_r = std::min(slice_rows, rows - s * slice_rows);
+        const uint32_t q_slice_dma = uint32_t(impl_->q_dev.dma_addr + size_t(s) * q_slice_bytes);
+
+        // 1. QK GEMM tiles -> scores_dev (NC1HWC0 FP16)
+        for (size_t nt = 0; nt < qk_n_tiles; ++nt) {
+            const uint32_t b_tile_dma = uint32_t(packed_key.dma_address(kv_head, nt * qk_tile_n, 0));
+            const uint32_t c_tile_dma = scores_dma + uint32_t(nt * qk_tile_n * size_t(slice_rows) * sizeof(uint16_t));
+            emit_resident_gemm_task(push_task(112, 0x0d), slice_r, slice_rows, qk_tile_n, qk_tile_k,
+                                    q_slice_dma, b_tile_dma, c_tile_dma,
+                                    /*a_nc1hwc0=*/false, /*c_half_nc1hwc0=*/true);
+        }
+
+        // 2. Device-resident Softmax: scores_dev -> probs_dev (NC1HWC0 FP16)
+        uint32_t cur_scores = scores_dma;
+        if (need_mask) {
+            const uint32_t mb_dma = uint32_t(impl_->mask_bias.dma_addr + size_t(s) * slice_bytes);
+            emit_rk3562_dpu_add_mask(push_task(82, 0x18), slice_r, keys, slice_rows,
+                                     scores_dma, mb_dma, a_dma);
+            cur_scores = a_dma;
+        }
+        emit_rk3562_dpu_row_max(push_task(82, 0x18), slice_rows, keys, slice_rows,
+                                cur_scores, max_raw_dma);
+        emit_rk3562_cna_bcast_max_1surf(push_task(112, 0x0d), slice_rows, slice_rows,
+                                        max_raw_dma, ones_dma, max_1s_dma);
+        emit_rk3562_dpu_sub_bcast(push_task(82, 0x18), slice_r, keys, slice_rows,
+                                  cur_scores, max_1s_dma, b_dma);
+        emit_rk3562_dpu_lut_exp_q15(push_task(82, 0x18), slice_r, keys, slice_rows,
+                                    b_dma, a_dma);
+        uint32_t cur_exp = a_dma;
+        if (need_mask) {
+            const uint32_t mm_dma = uint32_t(impl_->mask_mul.dma_addr + size_t(s) * slice_bytes);
+            emit_rk3562_dpu_mul_mask(push_task(82, 0x18), slice_r, keys, slice_rows,
+                                     a_dma, mm_dma, b_dma);
+            cur_exp = b_dma;
+        }
+        emit_rk3562_cna_row_sum8(push_task(112, 0x0d), slice_r, keys, slice_rows,
+                                 cur_exp, ones_dma, sum_1s_dma);
+        emit_rk3562_dpu_div_bcast(push_task(82, 0x18), slice_r, keys, slice_rows,
+                                  cur_exp, sum_1s_dma, probs_dma);
+
+        // 3. PV GEMM tiles: probs_dev (NC1HWC0 FP16) x packed_value -> pv_out (FP32)
+        for (size_t nt = 0; nt < pv_n_tiles; ++nt) {
+            for (size_t kt = 0; kt < pv_k_tiles; ++kt) {
+                const uint32_t a_tile_dma = probs_dma + uint32_t(kt * pv_tile_k * size_t(slice_rows) * sizeof(uint16_t));
+                const uint32_t b_tile_dma = uint32_t(packed_value.dma_address(kv_head, nt * pv_tile_n, kt * pv_tile_k));
+                const size_t tile_idx = size_t(s) * pv_slice_tiles + nt * pv_k_tiles + kt;
+                const uint32_t c_tile_dma = uint32_t(impl_->pv_out.dma_addr + tile_idx * pv_tile_elems * sizeof(float));
+                emit_resident_gemm_task(push_task(112, 0x0d), slice_r, slice_rows, pv_tile_n, pv_tile_k,
+                                        a_tile_dma, b_tile_dma, c_tile_dma,
+                                        /*a_nc1hwc0=*/true, /*c_half_nc1hwc0=*/false);
+            }
+        }
+    }
+
+    const int n = int(spans.size());
+    for (int t = 0; t < n; ++t) {
+        const uint64_t next_dma = (t + 1 < n)
+            ? (impl_->commands.dma_addr + spans[size_t(t + 1)].word_off * sizeof(uint64_t))
+            : 0;
+        const int next_amt = (t + 1 < n) ? spans[size_t(t + 1)].body_words : 0;
+        uint64_t* body = cmd + spans[size_t(t)].word_off;
+        const int bw = spans[size_t(t)].body_words;
+        if (next_dma) {
+            body[bw + 0] = E(T_PC_REG, R_PC_BASE_ADDRESS, uint32_t(next_dma));
+            body[bw + 1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, uint32_t((next_amt + 1) / 2 + 1));
+        } else {
+            body[bw + 0] = 0;
+            body[bw + 1] = 0;
+        }
+        body[bw + 2] = E(T_VERSION, 0x0000, 0);
+        body[bw + 3] = E(T_PC, R_OPERATION_ENABLE, spans[size_t(t)].enable_mask);
+
+        tasks[t].op_idx = 2;
+        tasks[t].enable_mask = spans[size_t(t)].enable_mask;
+        tasks[t].int_mask = 0x300;
+        tasks[t].int_clear = 0x1ffff;
+        tasks[t].regcfg_amount = uint32_t(bw);
+        tasks[t].regcmd_addr = impl_->commands.dma_addr + spans[size_t(t)].word_off * sizeof(uint64_t);
+    }
+
+    rc = sync_range(impl_->ctx, impl_->commands, 0, cursor * sizeof(uint64_t), RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+
+    rknpu_submit job{};
+    job.flags = RKNPU_JOB_PC;
+    job.timeout = 500;
+    job.task_number = uint32_t(n);
+    job.task_obj_addr = impl_->tasks.obj_addr;
+    job.subcore_task[0] = {0, uint32_t(n)};
+    job.fence_fd = -1;
+    if (ioctl(impl_->ctx->fd, IOCTL_SUBMIT, &job) < 0) return RK_NPU_ERR_SUBMIT;
+
+    rc = sync_range(impl_->ctx, impl_->pv_out, 0, pv_total_bytes, RK_NPU_SYNC_FROM_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+
+    // Accumulate FP32 PV K-tile partials into output_rowmajor
+    const auto* pv_src = static_cast<const float*>(impl_->pv_out.vaddr);
+    for (int s = 0; s < slices; ++s) {
+        const int r0 = s * slice_rows;
+        const int slice_r = std::min(slice_rows, rows - r0);
+        for (int r = 0; r < slice_r; ++r) {
+            float* dst = output_rowmajor + size_t(r0 + r) * value_dim;
+            if (!row_all_masked.empty() && row_all_masked[size_t(r0 + r)]) {
+                std::fill_n(dst, value_dim, 0.0f);
+                continue;
+            }
+            for (size_t nt = 0; nt < pv_n_tiles; ++nt) {
+                const size_t n0 = nt * pv_tile_n;
+                const size_t cols = std::min(pv_tile_n, size_t(value_dim) - n0);
+                for (size_t kt = 0; kt < pv_k_tiles; ++kt) {
+                    const size_t tile_idx = size_t(s) * pv_slice_tiles + nt * pv_k_tiles + kt;
+                    const float* tile = pv_src + tile_idx * pv_tile_elems + size_t(r) * pv_tile_n;
+                    if (kt == 0) {
+                        std::copy_n(tile, cols, dst + n0);
+                    } else {
+                        for (size_t c = 0; c < cols; ++c) dst[n0 + c] += tile[c];
+                    }
+                }
+            }
+        }
+    }
+    return RK_NPU_OK;
 }
 
 }  // namespace rknpu2_matmul_open::rk3562

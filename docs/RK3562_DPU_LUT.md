@@ -203,3 +203,86 @@ WDMA `0x405c = 0x003f007f`, RDMA `0x500c`/`0x5010` = 127/63, channels stay 8.
 That reduces the same 458,752-element block to 7 tasks instead of 112 (1-D
 512x1x8) or 896 (16x32). RK3562 does not use that encoding as-is: its captures
 put a block repetition count in `0x4024` and keep `0x4020` at `cols-1`.
+
+## 8. Experimental chained LUT acceptance (2026-12-07)
+
+`rk_npu_rk3562_lut_exp_f16_chain()` loads the carrier table once and chains
+512-element tasks in one synchronous submission. The caller owns input/output
+cache synchronization. It does not perform row max, masking, summation, or
+normalization. The existing two-shape API remains unchanged.
+
+Build `test_rk3562_lut_softmax` for RK3562 and run it on board. It checks
+1/17/128/257/512/1024/1912/2048-element rows, masked/causal rows, fully masked
+rows and equal large scores. The chained output must match single-tile output
+bit for bit; normalized probability L1 error must be below 0.003. The probe
+explicitly subtracts the carrier's +16 bias, zeros masked positions and uses
+CPU exp below -16. Centering and normalization are CPU operations in this test.
+
+The experimental Attention route is selected by
+`OPEN_RKNPU2_RK3562_SOFTMAX=lut`; the default remains CPU softmax. It uses
+batched QK/PV but still copies scores to CPU for centering and probabilities
+back for PV. It is **not** the generic fused Attention emitter and does not
+make `rk_npu_attention_f16_cache_create()` available on RK3562.
+
+`bench_attention_lut` measures the complete cached native Attention API call
+(KV upload excluded). `OPEN_RKNPU2_ATTENTION_PROFILE=1` adds wall-clock stage
+timings, including synchronization and submission waits. This benchmark's
+`cpu` softmax setting still runs QK and PV on the NPU; it is not an all-CPU
+Attention benchmark. The measured LUT hybrid is slower, so it remains opt-in.
+
+## 9. Device-resident DPU/CNA Softmax and single-submit QK→Softmax→PV chain (2026-12-07)
+
+Captured from RKNN Toolkit 2.2.0 static FP16 Softmax models on RK3562
+(`1x1x{128,257,512,2048}`, `1x14x{128,2048}`, `1x16x257`), the full device
+Softmax chain is now parameterized in `src/rk_npu_rk3562_softmax.cpp` and
+exposed via `rk_npu_rk3562_softmax_f16_device()` (plus reusable
+`Rk3562DpuSoftmaxWorkspace`):
+
+* **Layout**: sliced NC1HWC0 `[ceil(rows/16), ceil(cols/8), 16, 8]` FP16.
+* **Primitives** (all chained in one PC-chain `IOCTL_SUBMIT`, LUT loaded once):
+  1. Optional `DPU ADD` (`0x407c=0x0002c0c0`) for additive mask (`0.0` / `-10000.0`).
+  2. `DPU Row-Max` (`0x400c=0x020001e5`, `0x4014=0xfbff`, `0x4024=0x01c00000`).
+  3. `CNA Bcast-Max` (1-surface `C_out=8`, 256 bytes instead of full `K` broadcast).
+  4. `DPU Sub` (`0x407c=0x0004c0c0`) with `RDMA 0x5034=0x40000008`,
+     `RDMA 0x5040=0`, `RDMA 0x506c=-rows` (negative notch broadcasts the 1-surface
+     row-max across all `ceil(K/8)` surfaces).
+  5. `DPU Q15 LUT Exp` (`0x4064=0x40a00000`, `0x4068=0x6a660000`,
+     `0x40b4=0x0000f00e` with `minus_exp=15`) outputting true FP16 `exp(x) ∈ [0,1]`.
+  6. Optional `DPU MUL` (`0x407c=0x01004194`) for exact zeroing of masked/padded lanes.
+  7. `CNA Row-Sum` (`C_out=8`, 64-byte K alignment via `K_pad32`, writing `sum[r]`
+     into all 8 lanes of `[1, 16, 8]`).
+  8. `DPU Div` (`0x4010=0x20000001`, `0x407c=0x010421c8`, `RDMA 0x5044=0x0000f821`,
+     `RDMA 0x506c=-rows`) outputting normalized FP16 probabilities.
+
+Hardware test `test_rk3562_dpu_softmax` passes 56/56 cases covering
+`cols ∈ {1,17,128,257,512,1024,1912,2048}`, `rows ∈ {1,7,14,16,33}`, unmasked,
+causal, sparse, and equal `±1000` scores (`max_L1 ≤ 0.00089`, `masked=0.0`,
+bit-exact repeatability).
+
+`ResidentAttentionChain` (`src/rk_npu_rk3562.cpp`, selected via
+`OPEN_RKNPU2_RK3562_SOFTMAX=dpu`) chains QK (writing FP16 NC1HWC0 directly),
+device-resident Softmax, and PV (reading FP16 NC1HWC0 directly) into **one
+single `IOCTL_SUBMIT` per KV group** with zero CPU score/probability round-trip.
+Measured on RK3562 (`heads=14, groups=2, Q=1, D=64`, cached KV, 10-run mean):
+
+| K | CPU softmax (`cpu`) | Old hybrid LUT (`lut`) | Device-resident chain (`dpu`) |
+|---:|---:|---:|---:|
+| 128 | 0.215 ms | 0.951 ms | 0.248 ms |
+| 512 | 0.601 ms | 1.672 ms | 0.446 ms (1.35x) |
+| 1024 | 1.065 ms | 2.565 ms | 0.698 ms (1.53x) |
+| 1912 | 1.909 ms | 4.130 ms | 1.171 ms (1.63x) |
+| 2048 | 2.041 ms | 4.322 ms | 1.203 ms (1.70x) |
+
+All 24 mask/multi-token cases (`Q ∈ {1,7,33}`, `K ∈ {257,2048}`, `mask ∈ {0..3}`)
+pass with `repeatable=1` and `rms ≤ 0.00152`. CPU softmax remains the default
+until `OPEN_RKNPU2_RK3562_SOFTMAX=dpu` is promoted.
+
+### Stateful expanded MLA regression fix
+
+Root cause of the non-deterministic expanded MLA equal-prefix failure in
+`test_rk3562_stateful`: `run_gemm()`'s `want_wide` FP16 path allocated 6 CBUF
+banks (192 KiB) for data and 6 banks (192 KiB) for weights without checking
+that `N * K * 2 <= 192 KiB`. For MLA projection (`M=3, N=256, K=512`), the
+256 KiB weight tile overflowed the 6 weight banks and raced with the MAC
+pipeline. Capping `want_wide` at `N * K * 2 <= 192 KiB` makes `test_rk3562_stateful`
+pass 5/5 consecutive runs bit-exactly.

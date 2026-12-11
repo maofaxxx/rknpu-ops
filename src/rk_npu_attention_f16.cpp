@@ -1209,9 +1209,11 @@ int rk_npu_attention_f16_query(const rk_npu_attention_f16_config* c,int capacity
 }
 #if defined(RK_NPU_SOC_RK3562)
 /* The native-layout task chain and the DPU LUT exponent below are programmed
- * against the RK3588 register map.  RK3562 needs its own emitter (see the
- * vendor FP16 recipe in rk_npu_rk3562.cpp) plus a matching LUT exponent task;
- * until those exist, report the geometry as unsupported instead of submitting
+ * against the RK3588 register map. RK3562 has a separate GEMM backend and
+ * standalone DPU LUT operators, but this native-layout fused graph still needs
+ * an RK3562-specific emitter and verified task/data-layout integration. This
+ * software guard does not imply that RK3562 lacks DPU/LUT hardware support.
+ * Until that graph is verified, report the geometry as unsupported instead of submitting
  * a job the driver will time out and then soft-reset.  The public API is
  * identical on both SoCs so callers keep one call site. */
 static bool native_attention_available(){return false;}
