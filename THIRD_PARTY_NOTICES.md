@@ -4,6 +4,14 @@ Original project contributions are licensed under GNU AGPL version 3 only
 (`AGPL-3.0-only`); see [LICENSE](LICENSE). This grant covers rights held by
 the project contributors and does not replace third-party permissions.
 
+## Project origin and modifications
+
+`rknpu-ops` continues [happyme531/rknpu2_matmul_open](https://github.com/happyme531/rknpu2_matmul_open).
+The inherited Git history, contributor attribution and existing notices are
+preserved. Changes include the RK3562 backend and device-buffer support, fused
+convolution and LSTM work, and the multi-chip project documentation updated
+on 2026-11-30. Individual change dates and authors are recorded in Git.
+
 ## allbilly/rk3588
 
 The source comments in `src/rk_npu_matmul_f16.cpp` and
