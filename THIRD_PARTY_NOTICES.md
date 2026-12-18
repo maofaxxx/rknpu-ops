@@ -34,6 +34,16 @@ The NEON exponential implementation used by
 The upstream revision, copyright notice and MIT license are preserved in
 [LICENSES/ggml-MIT.txt](LICENSES/ggml-MIT.txt).
 
+## rocket-userspace
+
+The RK3576 INT8 dense-int32 and FP16 matmul-form register generators in
+`src/rk3576_i8_conv_base.h` and `src/rk3576_fp16_gemm_prog.h` are extracted from
+rocket-userspace (`src/npu_regcmd_rk3576.c`), Copyright (C) 2026 The
+rocket-userspace authors, under the MIT license. The license text is preserved
+in [LICENSES/rocket-userspace-MIT.txt](LICENSES/rocket-userspace-MIT.txt).
+
+Source: <https://github.com/gregordinary/rocket-userspace>
+
 ## Perfetto
 
 Optional tracing uses the Perfetto v58.2 C++ SDK. The bootstrap tool downloads
