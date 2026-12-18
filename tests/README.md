@@ -44,6 +44,10 @@ Two executables sweep the `int8 × int8 → fp32` matmul over a wide M / N / K g
 | `test_i4_header_c`, `test_w4a8_header_c` | compile-only targets for the integer and floating W4 C headers |
 | `test_autotune_cpu` | shared timing/failure handling, W8 cache compatibility, W4 bounds and cache invalidation, caller affinity |
 | `test_w4a8_tune` | board W4 tuning, selected-weight construction, full outputs, cache hits, family reuse and sampled saturation rejection |
+| `test_rk3576_f16_gemm_fast` | RK3576 fast FP16 matmul-form GEMM: packed-B/one-shot/plan APIs, N=16/32/48 padding, bit-exact integer shapes, float max error ~1e-6, prepared-plan throughput |
+| `test_rk3576_multi_target` | RK3576 fixed-shape ONNX graph runner: fully device-resident NPU operators, direct FP16 GEMM, 15 submissions / 3478 tasks, per-module profiling, accuracy vs ONNX Runtime and bitwise checks on every inference |
+| `tools/rknn_bench_multi_target.cpp` | optional RKNN runtime comparison harness (build on board with vendor `rknn_api.h` and `librknnrt`) for the same model and input bundle |
+| `tools/rk3576_ioctl_count.cpp` | optional LD_PRELOAD shim reporting rknpu SUBMIT tasks, per-core-mask histograms and MEM_SYNC interactions of our runner or RKNN |
 
 Shared scaffolding (dimension sweeps, reference, classification, buffers) lives in
 `test_common.h`; the vendor-comparison wrapper in `official_matmul.h`.

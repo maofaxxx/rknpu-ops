@@ -64,8 +64,8 @@ if(RK_NPU_ENABLE_TRACE)
 endif()
 
 set(RK_NPU_SOC "rk3588" CACHE STRING "Target Rockchip SoC")
-set_property(CACHE RK_NPU_SOC PROPERTY STRINGS rk3588 rk3562 rk356x rk3566 rk3568 rk2118)
-if(NOT RK_NPU_SOC MATCHES "^(rk3588|rk3562|rk356x|rk3566|rk3568)$")
+set_property(CACHE RK_NPU_SOC PROPERTY STRINGS rk3588 rk3562 rk356x rk3566 rk3568 rk3576 rk2118)
+if(NOT RK_NPU_SOC MATCHES "^(rk3588|rk3562|rk356x|rk3566|rk3568|rk3576)$")
   message(FATAL_ERROR "Unsupported RK_NPU_SOC: ${RK_NPU_SOC}")
 endif()
 
@@ -155,7 +155,23 @@ set(RK_NPU_PUBLIC_HEADERS
   include/rk_npu_conv1x1_f16.h
   include/rk_npu_gemm_epilogue_f16.h)
 
-if(RK_NPU_SOC MATCHES "^(rk356x|rk3566|rk3568)$")
+if(RK_NPU_SOC STREQUAL "rk3576")
+  set(RK_NPU_SRCS src/rk_npu_core.cpp src/rk_npu_rk3576.cpp
+      src/rk_npu_conv1x1_f16.cpp src/rk_npu_lstm_f16.cpp
+      src/rk_npu_rk3576_tsa.cpp src/rk_npu_rk3576_attention.cpp
+      src/rk_npu_rk3576_mla.cpp src/rk_npu_rk3576_gdn.cpp
+      src/rk_npu_rk3576_gdn_api.cpp src/rk_npu_rk3576_dw_sep.cpp
+      src/rk_npu_rk3576_lut.cpp src/rk_npu_rk3576_i8.cpp
+      src/rk_npu_rk3576_moe_w8.cpp)
+  set(RK_NPU_PUBLIC_HEADERS include/rk_npu_common.h include/rk_npu_rk3576.h
+      include/rk_npu_conv1x1_f16.h include/rk_npu_lstm_f16.h
+      include/rk_npu_rk3562.h include/rk_npu_gdn.h
+      include/rk_npu_dw_sep_f16.h include/rk_npu_rk3576_lut.h
+      include/rk_npu_rk3576_i8.h include/rk_npu_moe_w8.h)
+  if(NOT RK_NPU_ENABLE_TRACE)
+    list(APPEND RK_NPU_SRCS src/rk_npu_trace.cpp)
+  endif()
+elseif(RK_NPU_SOC MATCHES "^(rk356x|rk3566|rk3568)$")
   # RK3566/RK3568: the RK3562 register backend is not compatible.  Start with
   # the FP16 GEMM plus the generic LSTM / 1x1 / GEMM-epilogue operators.
   set(RK_NPU_SRCS
@@ -233,6 +249,63 @@ if(RK_NPU_ENABLE_TRACE)
 else()
   target_compile_definitions(rk_npu_matmul PUBLIC RK_NPU_ENABLE_TRACE=0)
   target_compile_definitions(rk_npu_matmul_static PUBLIC RK_NPU_ENABLE_TRACE=0)
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS rk_npu_matmul
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(RK_NPU_ENABLE_TRACE)
+  install(TARGETS rk_npu_trace LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(FILES "${RK_NPU_PERFETTO_ROOT}/perfetto.h" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(FILES "${RK_NPU_PERFETTO_ROOT}/LICENSE"
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/rk_npu_matmul RENAME Perfetto-LICENSE)
+endif()
+
+if(RK_NPU_SOC STREQUAL "rk3576")
+  add_executable(test_rk3576_matmul tests/test_rk3576_matmul.cpp)
+  target_link_libraries(test_rk3576_matmul PRIVATE rk_npu_matmul)
+  target_compile_definitions(rk_npu_matmul PRIVATE RK_NPU_SOC_RK3576=1)
+  target_compile_definitions(rk_npu_matmul_static PRIVATE RK_NPU_SOC_RK3576=1)
+  add_executable(test_conv1x1_f16 tests/test_conv1x1_f16.cpp)
+  target_link_libraries(test_conv1x1_f16 PRIVATE rk_npu_matmul)
+  add_executable(test_lstm_f16 tests/test_lstm_f16.cpp)
+  target_link_libraries(test_lstm_f16 PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_fattn tests/test_rk3576_fattn.cpp)
+  target_include_directories(test_rk3576_fattn PRIVATE tests src)
+  target_link_libraries(test_rk3576_fattn PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_attention tests/test_rk3576_attention.cpp)
+  target_include_directories(test_rk3576_attention PRIVATE tests src)
+  target_link_libraries(test_rk3576_attention PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_mla tests/test_rk3576_mla.cpp)
+  target_include_directories(test_rk3576_mla PRIVATE tests src)
+  target_link_libraries(test_rk3576_mla PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_gdn tests/test_rk3576_gdn.cpp)
+  target_include_directories(test_rk3576_gdn PRIVATE tests src)
+  target_link_libraries(test_rk3576_gdn PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_gdn_api tests/test_rk3576_gdn_api.cpp)
+  target_include_directories(test_rk3576_gdn_api PRIVATE tests src)
+  target_link_libraries(test_rk3576_gdn_api PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_dw_sep tests/test_rk3576_dw_sep.cpp)
+  target_include_directories(test_rk3576_dw_sep PRIVATE tests src)
+  target_link_libraries(test_rk3576_dw_sep PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_lut tests/test_rk3576_lut.cpp)
+  target_include_directories(test_rk3576_lut PRIVATE tests src)
+  target_link_libraries(test_rk3576_lut PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_i8_gemm tests/test_rk3576_i8_gemm.cpp)
+  target_include_directories(test_rk3576_i8_gemm PRIVATE tests src)
+  target_link_libraries(test_rk3576_i8_gemm PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_f16_gemm_fast tests/test_rk3576_f16_gemm_fast.cpp)
+  target_include_directories(test_rk3576_f16_gemm_fast PRIVATE tests src)
+  target_link_libraries(test_rk3576_f16_gemm_fast PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_multi_target tests/test_rk3576_multi_target.cpp
+    tests/rk3576_multi_target_runtime.cpp tests/rk3576_multi_target_graph.cpp)
+  target_include_directories(test_rk3576_multi_target PRIVATE tests src)
+  target_link_libraries(test_rk3576_multi_target PRIVATE rk_npu_matmul)
+  add_executable(test_rk3576_moe_w8 tests/test_rk3576_moe_w8.cpp)
+  target_include_directories(test_rk3576_moe_w8 PRIVATE tests src)
+  target_link_libraries(test_rk3576_moe_w8 PRIVATE rk_npu_matmul)
+  return()
 endif()
 
 # ---- demo executables ----
@@ -576,17 +649,6 @@ target_link_libraries(tune_quant_matmul PRIVATE rk_npu_matmul)
 
 add_executable(probe_ac_layout tests/probe_ac_layout.cpp)
 target_link_libraries(probe_ac_layout PRIVATE rk_npu_matmul)
-
-include(GNUInstallDirs)
-install(TARGETS rk_npu_matmul
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-if(RK_NPU_ENABLE_TRACE)
-  install(TARGETS rk_npu_trace LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
-  install(FILES "${RK_NPU_PERFETTO_ROOT}/perfetto.h" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-  install(FILES "${RK_NPU_PERFETTO_ROOT}/LICENSE"
-          DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/rk_npu_matmul RENAME Perfetto-LICENSE)
-endif()
 
 add_executable(test_w4a8_low_cpu tests/test_w4a8_low_cpu.cpp)
 target_link_libraries(test_w4a8_low_cpu PRIVATE rk_npu_matmul ${CMAKE_DL_LIBS})

@@ -340,7 +340,8 @@ extern "C" int rk_npu_rk3562_gemm_plan_info(const rk_npu_rk3562_gemm_plan* p,
     return RK_NPU_OK;
 }
 
-static int pack_b_impl(rk_npu_rk3562_gemm_plan* p, const uint16_t* b, size_t stride) {
+static int pack_b_impl(rk_npu_rk3562_gemm_plan* p, const uint16_t* b, size_t stride,
+                       bool transposed = false) {
     if (!p || !b) return RK_NPU_ERR_PARAM;
     auto* dst = static_cast<uint16_t*>(p->b.vaddr);
     std::memset(dst, 0, p->b.size);
@@ -357,7 +358,7 @@ static int pack_b_impl(rk_npu_rk3562_gemm_plan* p, const uint16_t* b, size_t str
                     if (nn >= size_t(p->N)) continue;
                     const size_t idx = (nn / 8) * (k / 16) * 8 * 16 +
                                        (kk / 16) * 8 * 16 + (nn % 8) * 16 + kk % 16;
-                    tile[idx] = src[gk * p->N + nn];
+                    tile[idx] = transposed ? src[nn * p->K + gk] : src[gk * p->N + nn];
                 }
             }
         }
@@ -527,12 +528,67 @@ static int run_f16_two_tiles(rk_npu_rk3562_gemm_plan* p, const uint16_t* a,
     return RK_NPU_OK;
 }
 
+static int run_f16_chained(rk_npu_rk3562_gemm_plan* p, int M, const uint16_t* a,
+                            uint16_t* c) {
+    const size_t m = p->tile_m, n = p->tile_n, k = p->tile_k;
+    const size_t chunks = (size_t(M) + m - 1) / m;
+    if (chunks <= 1) return RK_NPU_ERR_PARAM;
+    const size_t a_tile_elems = m * k;
+    const size_t c_bytes = m * (n + 2) * sizeof(float);
+    std::vector<std::vector<uint64_t>> bodies;
+    bodies.reserve(chunks);
+    auto* a_all = static_cast<uint16_t*>(p->a.vaddr);
+    for (size_t ci = 0; ci < chunks; ++ci) {
+        const size_t rows = std::min(m, size_t(M) - ci * m);
+        auto* dst = a_all + ci * a_tile_elems;
+        if (rows == m && k == size_t(p->K)) {
+            std::memcpy(dst, a + ci * m * k, a_tile_elems * sizeof(uint16_t));
+        } else {
+            for (size_t r = 0; r < rows; ++r) {
+                const size_t valid = std::min(k, size_t(p->K));
+                std::copy_n(a + (ci * m + r) * p->K, valid, dst + r * k);
+                std::fill_n(dst + r * k + valid, k - valid, uint16_t(0));
+            }
+            std::fill_n(dst + rows * k, (m - rows) * k, uint16_t(0));
+        }
+        std::vector<uint64_t> body;
+        patch_body(body, m, n, k,
+                   uint32_t(p->a.dma_addr + ci * a_tile_elems * 2),
+                   uint32_t(p->b.dma_addr),
+                   uint32_t(p->c.dma_addr + ci * c_bytes),
+                   true, p->dpu_relu);
+        bodies.push_back(std::move(body));
+    }
+    int rc = rk_npu_mem_sync(p->ctx, &p->a, RK_NPU_SYNC_TO_DEVICE);
+    if (rc) return rc;
+    rc = submit_tile_group(p, bodies);
+    if (rc) return rc;
+    rc = rk_npu_mem_sync(p->ctx, &p->c, RK_NPU_SYNC_FROM_DEVICE);
+    if (rc) return rc;
+    const auto* raw = static_cast<const uint8_t*>(p->c.vaddr);
+    for (size_t ci = 0; ci < chunks; ++ci) {
+        const size_t rows = std::min(m, size_t(M) - ci * m);
+        const auto* tile = reinterpret_cast<const uint16_t*>(raw + ci * c_bytes);
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t col = 0; col < size_t(p->N); ++col)
+                c[(ci * m + r) * p->N + col] = tile[(col / 4) * m * 4 + r * 4 + col % 4];
+    }
+    return RK_NPU_OK;
+}
+
 static int run_f16_impl(rk_npu_rk3562_gemm_plan* p, int M, const uint16_t* a,
                         uint16_t* c, bool lut_exp, uint64_t device_a = 0) {
     if (!p || (!a && !device_a) || !c || M <= 0 || M > p->M) return RK_NPU_ERR_PARAM;
     if (!lut_exp && p->k_tiles == 1 && size_t(p->K) == p->tile_k &&
         size_t(M) == 2 * p->tile_m)
         return run_f16_two_tiles(p, a, c, device_a);
+    /* Same multi-body PC chain as the 3562 FP32 path: all M tiles share one
+     * A sync, one submit and one C sync instead of one round trip per tile. */
+    if (!lut_exp && !device_a && p->k_tiles == 1 && size_t(p->K) <= p->tile_k &&
+        size_t(M) > p->tile_m) {
+        const int rc = run_f16_chained(p, M, a, c);
+        if (rc != RK_NPU_ERR_PARAM) return rc;
+    }
     if (lut_exp) {
         rk_npu_mem tin{}, tout{};
         int trc = rk_npu_mem_alloc(p->domain, 64, RK_NPU_MEM_DATA_DEFAULT, &tin);
@@ -560,13 +616,18 @@ static int run_f16_impl(rk_npu_rk3562_gemm_plan* p, int M, const uint16_t* a,
             int rc = RK_NPU_OK;
             if (!device_a) {
                 auto* dst = static_cast<uint16_t*>(p->a.vaddr);
-                std::memset(dst, 0, p->a.size);
-                for (size_t r = 0; r < rows; ++r)
-                    for (size_t col = 0; col < k; ++col) {
-                        const size_t src = kt * k + col;
-                        dst[r * k + col] = src < size_t(p->K)
-                            ? a[(m0 + r) * p->K + src] : uint16_t(0);
+                const size_t start_k = kt * k;
+                const size_t valid_k = std::min(k, size_t(p->K) - start_k);
+                if (rows == m && k == size_t(p->K)) {
+                    std::memcpy(dst, a + m0 * k, m * k * sizeof(uint16_t));
+                } else {
+                    for (size_t r = 0; r < rows; ++r) {
+                        const auto* src = a + (m0 + r) * p->K + start_k;
+                        std::copy_n(src, valid_k, dst + r * k);
+                        std::fill_n(dst + r * k + valid_k, k - valid_k, uint16_t(0));
                     }
+                    std::fill_n(dst + rows * k, (m - rows) * k, uint16_t(0));
+                }
                 rc = rk_npu_mem_sync(p->ctx, &p->a, RK_NPU_SYNC_TO_DEVICE);
                 a_dma = p->a.dma_addr;
             }
@@ -939,7 +1000,6 @@ static int run_bmm_transposed(
     if (std::max({a_count, b_count, c_count}) > SIZE_MAX / sizeof(uint16_t) / size_t(batches))
         return RK_NPU_ERR_PARAM;
     try {
-        std::vector<uint16_t> weights(b_count);
         rk_npu_rk3562_gemm_config cfg{};
         cfg.M = M;
         cfg.N = N;
@@ -951,10 +1011,7 @@ static int run_bmm_transposed(
         int rc = RK_NPU_OK;
         for (int batch = 0; batch < batches && !rc; ++batch) {
             const auto* bt = B + size_t(batch) * b_count;
-            for (int n = 0; n < N; ++n)
-                for (int k = 0; k < K; ++k)
-                    weights[size_t(k) * N + n] = bt[size_t(n) * K + k];
-            rc = rk_npu_rk3562_gemm_plan_pack_b(plan.get(), weights.data());
+            rc = pack_b_impl(plan.get(), bt, b_count, true);
             if (!rc) rc = run_f16_impl(
                 plan.get(), M, A ? A + size_t(batch) * a_count : nullptr,
                 C + size_t(batch) * c_count, false,

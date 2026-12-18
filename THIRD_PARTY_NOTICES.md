@@ -4,6 +4,14 @@ Original project contributions are licensed under GNU AGPL version 3 only
 (`AGPL-3.0-only`); see [LICENSE](LICENSE). This grant covers rights held by
 the project contributors and does not replace third-party permissions.
 
+## Project origin and modifications
+
+`rknpu-ops` continues [happyme531/rknpu2_matmul_open](https://github.com/happyme531/rknpu2_matmul_open).
+The inherited Git history, contributor attribution and existing notices are
+preserved. Changes include the RK3562 backend and device-buffer support, fused
+convolution and LSTM work, and the multi-chip project documentation updated
+on 2026-11-30. Individual change dates and authors are recorded in Git.
+
 ## allbilly/rk3588
 
 The source comments in `src/rk_npu_matmul_f16.cpp` and
@@ -25,6 +33,16 @@ The NEON exponential implementation used by
 `src/rk_npu_cpu_kernels.cpp` and `src/rk_npu_gdn_cpu.h` includes adaptations from ggml.
 The upstream revision, copyright notice and MIT license are preserved in
 [LICENSES/ggml-MIT.txt](LICENSES/ggml-MIT.txt).
+
+## rocket-userspace
+
+The RK3576 INT8 dense-int32 and FP16 matmul-form register generators in
+`src/rk3576_i8_conv_base.h` and `src/rk3576_fp16_gemm_prog.h` are extracted from
+rocket-userspace (`src/npu_regcmd_rk3576.c`), Copyright (C) 2026 The
+rocket-userspace authors, under the MIT license. The license text is preserved
+in [LICENSES/rocket-userspace-MIT.txt](LICENSES/rocket-userspace-MIT.txt).
+
+Source: <https://github.com/gregordinary/rocket-userspace>
 
 ## Perfetto
 

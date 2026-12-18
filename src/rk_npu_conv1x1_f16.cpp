@@ -5,6 +5,8 @@
 
 #if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
 #include "rk_npu_rk3562.h"
+#elif defined(RK_NPU_SOC_RK3576)
+#include "rk_npu_rk3576.h"
 #else
 #include "rk_npu_mm.h"
 #endif
@@ -33,7 +35,7 @@ rk_npu_rk3562_gemm_plan* make_plan(rk_npu_iommu_domain* domain, int M, int N, in
     cfg.wide = -1;
     return rk_npu_rk3562_gemm_plan_create_ex(domain, &cfg);
 }
-#else
+#elif !defined(RK_NPU_SOC_RK3576)
 struct MmSlot {
     rk_npu_mm_plan* plan = nullptr;
     rk_npu_mm_packed_b* packed_b = nullptr;
@@ -78,6 +80,9 @@ struct rk_npu_conv1x1_f16 {
     std::vector<uint16_t> b_h;   /* [(Cin+1)][Cout], last row = bias */
     std::vector<uint16_t> a16_h; /* [rows][Cin+1], last col = 1 */
     std::vector<uint16_t> c16;   /* [rows][Cout] FP16 */
+#elif defined(RK_NPU_SOC_RK3576)
+    rk_npu_iommu_domain* domain = nullptr;
+    std::vector<uint16_t> a16;
 #else
     MmSlot slot;
     std::vector<float> a32;
@@ -107,6 +112,9 @@ extern "C" rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
     op->cfg = *config;
 #if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     op->ctx = domain->ctx;
+#elif defined(RK_NPU_SOC_RK3576)
+    op->domain = domain;
+    rknpu2_matmul_open::detail::retain_domain(domain);
 #endif
 
     try {
@@ -132,6 +140,8 @@ extern "C" rk_npu_conv1x1_f16* rk_npu_conv1x1_create(
         op->plan = make_plan(domain, int(rows), M, C);
         if (!op->plan || rk_npu_rk3562_gemm_plan_pack_b(op->plan, op->b.data()))
             throw std::bad_alloc();
+        op->a16.resize(size_t(rows) * C);
+#elif defined(RK_NPU_SOC_RK3576)
         op->a16.resize(size_t(rows) * C);
 #else
         if (!make_slot(domain, int(rows), M, C, op->b.data(), op->slot))
@@ -204,6 +214,13 @@ extern "C" int rk_npu_conv1x1_run(rk_npu_conv1x1_f16* op, const uint16_t* input,
         tm = rows;
         tn = M;
     }
+#elif defined(RK_NPU_SOC_RK3576)
+    for (int n = 0; n < N; ++n)
+        for (size_t i = 0; i < hw; ++i)
+            for (int c = 0; c < C; ++c)
+                op->a16[(size_t(n) * hw + i) * C + c] = input[(size_t(n) * C + c) * hw + i];
+    const int rc = rk_npu_rk3576_f16f16f32(op->domain, int(rows), M, C,
+                                          op->a16.data(), op->b.data(), op->c.data());
 #else
     for (int n = 0; n < N; ++n)
         for (size_t i = 0; i < hw; ++i)
@@ -296,6 +313,8 @@ extern "C" void rk_npu_conv1x1_free(rk_npu_conv1x1_f16* op) {
 #if defined(RK_NPU_SOC_RK3562) || defined(RK_NPU_SOC_RK356X)
     if (op->plan) rk_npu_rk3562_gemm_plan_free(op->plan);
     if (op->plan_h) rk_npu_rk3562_gemm_plan_free(op->plan_h);
+#elif defined(RK_NPU_SOC_RK3576)
+    rknpu2_matmul_open::detail::release_domain(op->domain);
 #else
     free_slot(op->slot);
 #endif

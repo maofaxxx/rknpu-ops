@@ -17,7 +17,8 @@
 | `RK_NPU_MM_K_TILING` | 开 | `rk_npu_mm_autotune_config_init` | FP16 调优允许 K 分块和 NPU FP16 Add 归约；`off`/`0` 关闭 |
 | `RK_NPU_ATTN_LUT_EXP` | 开 | stable Attention cache 创建 | 使用 DPU 指数曲线；`0` 恢复 CPU softmax |
 | `RK_NPU_ATTN_LUT_SUBMIT` | `pingpong` | Attention graph 创建 | LUT 提交方式：`pingpong`、`pc`、`split` |
-| `RK_NPU_LSTM_CPU_REC` | 关 | `rk_npu_lstm_f16_create` | LSTM recurrent 小 GEMM 改用 CPU FP32 GEMV；输入投影仍在 NPU |
+| `RK_NPU_LSTM_CPU_REC` | 按平台和形状决定 | `rk_npu_lstm_f16_create` | recurrent 投影使用 CPU FP32/NEON GEMV，输入投影仍在 NPU |
+| `RK_NPU_LSTM_ALL_NPU` | 关 | `rk_npu_lstm_f16_create`（RK356x/RK3576） | 强制 recurrent 投影使用 NPU |
 | `XDG_CACHE_HOME`、`HOME` | 见下文 | cache path 参数为 NULL 时 | autotune 结果目录 |
 
 改环境变量不会改已经建好的 workspace 或 weight。W8A8 模式在 `plan_config()` 里读一次并写进 plan；W4A8 倍数写进 `rk_npu_w4a8_weight_info`；`RK_NPU_MOE_W4_MIXED` 写进 workspace 的 `mixed_chain`。`RK_NPU_MOE_TRACE` 是每次 submit 现读的。
@@ -37,13 +38,20 @@ PINGPONG 提交 exponential/PV。同链 PINGPONG 是默认方式。若 FP16 PV p
 的幅值界或4095-task上限不允许 LUT，沿用 CPU softmax。两条路径的 FP16
 舍入不同，完整模型的质量结果见 [Attention](docs/ATTENTION.md#stable-lut-exponential)。
 
-## LSTM：`RK_NPU_LSTM_CPU_REC`
+## LSTM：`RK_NPU_LSTM_CPU_REC` / `RK_NPU_LSTM_ALL_NPU`
 
-默认关闭，LSTM 的输入投影和 recurrent 投影都走 NPU。设为 `1` 时，`create`
-额外保留一份 FP32 recurrent 权重；运行时输入投影仍在 NPU，recurrent 投影改用
-CPU FP32 GEMV。适用于 `B*4H*H` 很小、每次 NPU submit 的固定开销大于计算的
-场景（例如 `S=6, B=1, H=32`）。开关在 `rk_npu_lstm_f16_create` 读取并固化；
-默认行为不变，SCNet 上需要显式设置才会启用。
+RK3562/RK3588 默认将输入和 recurrent 投影放在 NPU；设置
+`RK_NPU_LSTM_CPU_REC=1` 后，创建算子时额外保留 FP32 recurrent 权重，
+运行时输入投影仍由 NPU 执行，recurrent 投影使用 CPU FP32/NEON GEMV。
+
+RK356x 默认使用 CPU recurrent 投影，设置 `RK_NPU_LSTM_ALL_NPU=1`
+可强制走 NPU。RK3576 在非 fused 路径且 `B*4H*H <= 262144` 时默认使用
+CPU recurrent 投影；设置 `RK_NPU_LSTM_ALL_NPU=1` 可强制 NPU，
+设置 `RK_NPU_LSTM_CPU_REC=1` 可强制 CPU，后者优先。两个开关按环境变量
+是否存在读取，在 `rk_npu_lstm_f16_create` 时固定。
+
+以上开关适用于通用 LSTM API。RK3576 的 multi_target 生成图使用单独的
+全 NPU LSTM 实现，内部激活和状态为 FP16。
 
 ## 新 MM/BMM：`RK_NPU_MM_SPLIT_K`
 
