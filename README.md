@@ -299,6 +299,20 @@ and [NVDLA register group notes](https://github.com/gregordinary/rockchip-npu-no
 `tools/rknn_bench_multi_target.cpp` is the vendor RKNN comparison harness.
 The RKNN comparison model is non-quantized FP16.
 
+#### OVC Enrollment and Separator model runner
+
+The [RK3576 OVC tools](tools/ovc_rk3576/README.md) provide a model-specific
+FP16 ONNX lowering and direct-register runtime. All activation arithmetic
+executes on the NPU. The runner includes dense and NC1W8 device layouts,
+direct GEMM writeback into convolution history buffers, DPU LUT normalization,
+parallel MinGRU scans, and device-resident recurrent blocks.
+
+On TaishanPi 3M at fixed CPU/NPU clocks, the measured warm medians were
+54.3 ms for Enrollment and 64.6 ms per Separator chunk, versus 81.0 ms
+and 99.2 ms for the corrected RKNN FP16 comparison. The 22-chunk audio
+stream includes its shorter final chunk; its waveform relative L2 error
+against ONNX Runtime was 0.3823%. Model files and audio are supplied locally.
+
 The original tile command was verified on TaishanPi 3M with RKNPU 0.9.8. The
 [RK3576 register notes](https://github.com/gregordinary/rockchip-npu-notes/blob/main/chips/rk3576-regcmd.md)
 describe the geometry and document the separate mainline rocket ABI.

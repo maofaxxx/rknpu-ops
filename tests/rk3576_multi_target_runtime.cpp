@@ -8,11 +8,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <cstring>
 #include <sys/ioctl.h>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <type_traits>
 #include <cstdio>
 
 using namespace rknpu2_matmul_open::detail;
@@ -506,6 +510,21 @@ int mt_emit_gemm_half(MtGraphRuntime* rt, int M, int K, int N,
     return 0;
 }
 
+int mt_emit_gemm_half_native8(MtGraphRuntime* rt,int M,int K,int N,int physical_width,
+                              uint32_t a_off,uint32_t w_off,uint32_t c_off) {
+    if(!rt || M<=0 || N<=0 || N%16 || physical_width<M || c_off%16 ||
+        uint64_t(c_off)+uint64_t(N/8-1)*physical_width*16+uint64_t(M)*16>rt->arena.size) return -1;
+    int rc=mt_emit_gemm_half(rt,M,K,N,a_off,w_off,c_off);
+    if(rc) return rc;
+    auto& words=rt->tasks.back().words;
+    // FP16 NC1W8: write successive eight-channel surfaces with the full
+    // physical width. The caller can offset the base for a history prefix.
+    reg_set(words,0x401c,uint32_t(physical_width));
+    reg_set(words,0x4028,0);
+    reg_set(words,0x40b8,uint32_t(2*physical_width-M));
+    return 0;
+}
+
 int mt_emit_convert(MtGraphRuntime* rt, int nf, uint32_t src_off, uint32_t dst_off) {
     if (!rt || nf <= 0 || (nf % 8)) return -1;
     uint32_t src = uint32_t(rt->arena_iova + src_off);
@@ -523,6 +542,35 @@ int mt_emit_copy(MtGraphRuntime* rt, int nh, uint32_t src_off, uint32_t dst_off)
     uint32_t zero = uint32_t(rt->arena_iova + rt->zero_off);
     auto body = make_copy_body(nh, src, dst, zero);
     push_dpu_task(rt, body, 0x18, 3);
+    return 0;
+}
+
+int mt_emit_native8_to_dense(MtGraphRuntime* rt,int time,int channels,int physical_width,
+                             uint32_t src_off,uint32_t dst_off) {
+    if(!rt || time<2 || channels<8 || channels%8 || physical_width<time || src_off%16 || dst_off%16 ||
+        uint64_t(src_off)+uint64_t(channels/8-1)*physical_width*16+uint64_t(time)*16>rt->arena.size ||
+        uint64_t(dst_off)+uint64_t(time)*channels*2>rt->arena.size) return -1;
+    const uint32_t zero=uint32_t(rt->arena_iova+rt->zero_off);
+    // One 8-channel surface per task. WDMA notch advances by one dense
+    // destination row; the source surface remains contiguous in NC1W8.
+    for(int group=0;group<channels/8;++group) {
+        uint32_t src=uint32_t(rt->arena_iova+src_off+group*physical_width*16);
+        uint32_t dst=uint32_t(rt->arena_iova+dst_off+group*16);
+        auto body=make_copy_body(time*8,src,dst,zero);
+        reg_set(body,0x401c,1);
+        reg_set(body,0x4020,0);
+        reg_set(body,0x4024,uint32_t(time-1));
+        reg_set(body,0x4028,uint32_t(channels/8-1));
+        reg_set(body,0x402c,7);
+        reg_set(body,0x4030,0x00070f00u);
+        reg_set(body,0x4034,uint32_t(time-1)<<16);
+        reg_set(body,0x40b8,0);
+        reg_set(body,0x500c,0);
+        reg_set(body,0x5010,uint32_t(time-1));
+        reg_set(body,0x5014,7);
+        reg_set(body,0x5040,uint32_t(time));
+        push_dpu_task(rt,body,0x18,3);
+    }
     return 0;
 }
 
@@ -558,6 +606,13 @@ static int emit_scalar_ew(MtGraphRuntime* rt, int nh, uint32_t src_off,
 int mt_emit_scale(MtGraphRuntime* rt, int nh, uint32_t src_off,
                   uint32_t scalar_bits, uint32_t dst_off) {
     return emit_scalar_ew(rt, nh, src_off, scalar_bits, dst_off, 0x010f4194u);
+}
+
+int mt_emit_scalar_ew(MtGraphRuntime* rt,int op,int nh,uint32_t src_off,
+                      uint32_t scalar_bits,uint32_t dst_off) {
+    if(op<0 || op>3) return -1;
+    const uint32_t config[]={0x0002c0c0u,0x010f4194u,0x0000c0c0u,0x0001c0c0u};
+    return emit_scalar_ew(rt,nh,src_off,scalar_bits,dst_off,config[op]);
 }
 
 int mt_emit_prelu(MtGraphRuntime* rt, int nh, uint32_t src_off,
@@ -614,6 +669,27 @@ int mt_add_output(MtGraphRuntime* rt, uint32_t off, int T, int C, int P, int tra
     d.off = off; d.T = T; d.C = C; d.P = P; d.transpose = transpose;
     rt->outputs.push_back(d);
     return 0;
+}
+
+int mt_add_input_dense(MtGraphRuntime* rt, uint32_t off, int T, int C, int P, int transpose,int layout) {
+    int rc=mt_add_input(rt,off,T,C,P,transpose);
+    if (!rc) rt->inputs.back().dense=layout;
+    return rc;
+}
+int mt_add_output_dense(MtGraphRuntime* rt, uint32_t off, int T, int C, int P, int transpose,int layout) {
+    int rc=mt_add_output(rt,off,T,C,P,transpose);
+    if (!rc) rt->outputs.back().dense=layout;
+    return rc;
+}
+int mt_add_input_native8(MtGraphRuntime* rt,uint32_t off,int T,int C,int P,int transpose) {
+    int rc=mt_add_input(rt,off,T,C,P,transpose);
+    if(!rc)rt->inputs.back().dense=2;
+    return rc;
+}
+int mt_add_output_native8(MtGraphRuntime* rt,uint32_t off,int T,int C,int P,int transpose) {
+    int rc=mt_add_output(rt,off,T,C,P,transpose);
+    if(!rc)rt->outputs.back().dense=2;
+    return rc;
 }
 
 int mt_builder_finish(MtGraphRuntime* rt) {
@@ -742,6 +818,10 @@ extern "C" void mt_prof_dump(void) {
                 static_cast<unsigned long long>(g_prof_timeouts),
                 static_cast<unsigned long long>(g_prof_recovered));
     if (!g_prof_runs) return;
+    std::printf("  total: invocations=%llu submits=%llu tasks=%llu\n",
+                static_cast<unsigned long long>(g_prof_runs),
+                static_cast<unsigned long long>(g_prof_submits),
+                static_cast<unsigned long long>(g_prof_tasks));
     const char* names[] = {"encoder", "enhance", "decoder"};
     for (unsigned i = 0; i < kStageCount; ++i)
         std::printf("STAGE %s ms=%.4f hw_ms=%.4f tasks=%.1f submits=%.1f\n", names[i],
@@ -753,8 +833,212 @@ extern "C" void mt_prof_dump(void) {
                 double(g_prof_tasks) / double(g_prof_runs));
 }
 
-static int mt_graph_run_once(MtGraphRuntime* rt, void* arena, const void* constants,
-                            const float* const* inputs, float* const* outputs) {
+#if defined(__aarch64__)
+static inline void transpose4(float32x4_t& a, float32x4_t& b, float32x4_t& c, float32x4_t& d) {
+    float32x4x2_t ab=vtrnq_f32(a,b), cd=vtrnq_f32(c,d);
+    a=vcombine_f32(vget_low_f32(ab.val[0]),vget_low_f32(cd.val[0]));
+    b=vcombine_f32(vget_low_f32(ab.val[1]),vget_low_f32(cd.val[1]));
+    c=vcombine_f32(vget_high_f32(ab.val[0]),vget_high_f32(cd.val[0]));
+    d=vcombine_f32(vget_high_f32(ab.val[1]),vget_high_f32(cd.val[1]));
+}
+static inline void store_half_group(uint16_t* dst,float32x4_t x) {
+    vst1q_u16(dst,vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(x)),vdup_n_u16(0)));
+}
+static inline float32x4_t load_half_group(const uint16_t* src) {
+    return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src)));
+}
+static inline void transpose4_half(uint16x4_t& a,uint16x4_t& b,uint16x4_t& c,uint16x4_t& d) {
+    auto ab=vtrn_u16(a,b),cd=vtrn_u16(c,d);
+    auto even=vtrn_u32(vreinterpret_u32_u16(ab.val[0]),vreinterpret_u32_u16(cd.val[0]));
+    auto odd=vtrn_u32(vreinterpret_u32_u16(ab.val[1]),vreinterpret_u32_u16(cd.val[1]));
+    a=vreinterpret_u16_u32(even.val[0]); b=vreinterpret_u16_u32(odd.val[0]);
+    c=vreinterpret_u16_u32(even.val[1]); d=vreinterpret_u16_u32(odd.val[1]);
+}
+static void pack_fast(const MtIoDesc& d,const float* src,uint16_t* dst) {
+    const int row=2*d.P;
+    std::memset(dst,0,size_t(d.T)*row*2);
+    if (!d.transpose) {
+        for (int t=0;t<d.T;++t) {
+            const float* in=src+size_t(t)*d.C;
+            uint16_t* out=dst+size_t(t)*row;
+            int c=0;
+            for (;c+4<=d.C;c+=4) store_half_group(out+PosOf(c),vld1q_f32(in+c));
+            for (;c<d.C;++c) out[PosOf(c)]=float_to_half(in[c]);
+        }
+        return;
+    }
+    int t=0;
+    for (;t+4<=d.T;t+=4) {
+        int c=0;
+        for (;c+4<=d.C;c+=4) {
+            float32x4_t a=vld1q_f32(src+size_t(c)*d.T+t), b=vld1q_f32(src+size_t(c+1)*d.T+t);
+            float32x4_t e=vld1q_f32(src+size_t(c+2)*d.T+t), f=vld1q_f32(src+size_t(c+3)*d.T+t);
+            transpose4(a,b,e,f);
+            store_half_group(dst+size_t(t)*row+PosOf(c),a);
+            store_half_group(dst+size_t(t+1)*row+PosOf(c),b);
+            store_half_group(dst+size_t(t+2)*row+PosOf(c),e);
+            store_half_group(dst+size_t(t+3)*row+PosOf(c),f);
+        }
+        for (;c<d.C;++c) for (int u=0;u<4;++u) dst[size_t(t+u)*row+PosOf(c)]=float_to_half(src[size_t(c)*d.T+t+u]);
+    }
+    for (;t<d.T;++t) for (int c=0;c<d.C;++c) dst[size_t(t)*row+PosOf(c)]=float_to_half(src[size_t(c)*d.T+t]);
+}
+static void unpack_fast(const MtIoDesc& d,const uint16_t* src,float* dst) {
+    const int row=2*d.P;
+    if (!d.transpose) {
+        for (int t=0;t<d.T;++t) {
+            const uint16_t* in=src+size_t(t)*row;
+            float* out=dst+size_t(t)*d.C;
+            int c=0;
+            for (;c+4<=d.C;c+=4) vst1q_f32(out+c,load_half_group(in+PosOf(c)));
+            for (;c<d.C;++c) out[c]=half_to_float(in[PosOf(c)]);
+        }
+        return;
+    }
+    int t=0;
+    for (;t+4<=d.T;t+=4) {
+        int c=0;
+        for (;c+4<=d.C;c+=4) {
+            float32x4_t a=load_half_group(src+size_t(t)*row+PosOf(c));
+            float32x4_t b=load_half_group(src+size_t(t+1)*row+PosOf(c));
+            float32x4_t e=load_half_group(src+size_t(t+2)*row+PosOf(c));
+            float32x4_t f=load_half_group(src+size_t(t+3)*row+PosOf(c));
+            transpose4(a,b,e,f);
+            vst1q_f32(dst+size_t(c)*d.T+t,a); vst1q_f32(dst+size_t(c+1)*d.T+t,b);
+            vst1q_f32(dst+size_t(c+2)*d.T+t,e); vst1q_f32(dst+size_t(c+3)*d.T+t,f);
+        }
+        for (;c<d.C;++c) for (int u=0;u<4;++u) dst[size_t(c)*d.T+t+u]=half_to_float(src[size_t(t+u)*row+PosOf(c)]);
+    }
+    for (;t<d.T;++t) for (int c=0;c<d.C;++c) dst[size_t(c)*d.T+t]=half_to_float(src[size_t(t)*row+PosOf(c)]);
+}
+#endif
+
+static int mt_tree_size(int time) { int size=1; while(size<time) size*=2; return size; }
+static int mt_tree_row(int time,int size) { int result=0; for (;size>1;size/=2,time/=2) result=2*result+(time%2); return result; }
+static uint64_t mt_io_bytes(const MtIoDesc& d) {
+    if(d.dense==2) return uint64_t((d.C+7)/8)*8*d.P*2;
+    return uint64_t(d.dense==3?mt_tree_size(d.T):d.T)*(d.dense?1:2)*d.P*2;
+}
+static void pack_half(const MtIoDesc& d,const uint16_t* src,uint16_t* dst) {
+    if (d.dense==3) {
+        int size=mt_tree_size(d.T);
+        std::memset(dst,0,size_t(size)*d.P*2);
+        for(int t=0;t<d.T;++t) std::copy_n(src+size_t(t)*d.C,d.C,dst+size_t(mt_tree_row(t,size))*d.P);
+        return;
+    }
+    if (d.dense==2) {
+        std::memset(dst,0,size_t((d.C+7)/8)*8*d.P*2);
+        for(int c=0;c<d.C;c+=8) {
+            int valid=std::min(8,d.C-c),t=0;
+#if defined(__aarch64__)
+            if(d.transpose && valid==8) for(;t+4<=d.T;t+=4) {
+                uint16x4_t a[8];for(int i=0;i<8;++i)a[i]=vld1_u16(src+size_t(c+i)*d.T+t);
+                transpose4_half(a[0],a[1],a[2],a[3]);transpose4_half(a[4],a[5],a[6],a[7]);
+                for(int i=0;i<4;++i)vst1q_u16(dst+(size_t(c/8)*d.P+t+i)*8,vcombine_u16(a[i],a[i+4]));
+            }
+#endif
+            for(;t<d.T;++t) {
+                auto* out=dst+(size_t(c/8)*d.P+t)*8;
+                if(!d.transpose)std::copy_n(src+size_t(t)*d.C+c,valid,out);
+                else for(int i=0;i<valid;++i)out[i]=src[size_t(c+i)*d.T+t];
+            }
+        }
+        return;
+    }
+    const int row=d.dense?d.P:2*d.P;
+    if (d.dense && !d.transpose) {
+        for (int t=0;t<d.T;++t) {
+            if (!d.transpose) std::copy_n(src+size_t(t)*d.C,d.C,dst+size_t(t)*row); else for (int c=0;c<d.C;++c) dst[size_t(t)*row+c]=src[size_t(c)*d.T+t];
+            std::fill(dst+size_t(t)*row+d.C,dst+size_t(t+1)*row,0);
+        }
+        return;
+    }
+    std::memset(dst,0,size_t(d.T)*row*2);
+#if defined(__aarch64__)
+    if (d.transpose) {
+        int t=0;
+        for (;t+4<=d.T;t+=4) {
+            int c=0;
+            for (;c+4<=d.C;c+=4) {
+                uint16x4_t a=vld1_u16(src+size_t(c)*d.T+t),b=vld1_u16(src+size_t(c+1)*d.T+t);
+                uint16x4_t e=vld1_u16(src+size_t(c+2)*d.T+t),f=vld1_u16(src+size_t(c+3)*d.T+t);
+                transpose4_half(a,b,e,f);
+                if(d.dense) vst1_u16(dst+size_t(t)*row+c,a); else vst1q_u16(dst+size_t(t)*row+PosOf(c),vcombine_u16(a,vdup_n_u16(0)));
+                if(d.dense) vst1_u16(dst+size_t(t+1)*row+c,b); else vst1q_u16(dst+size_t(t+1)*row+PosOf(c),vcombine_u16(b,vdup_n_u16(0)));
+                if(d.dense) vst1_u16(dst+size_t(t+2)*row+c,e); else vst1q_u16(dst+size_t(t+2)*row+PosOf(c),vcombine_u16(e,vdup_n_u16(0)));
+                if(d.dense) vst1_u16(dst+size_t(t+3)*row+c,f); else vst1q_u16(dst+size_t(t+3)*row+PosOf(c),vcombine_u16(f,vdup_n_u16(0)));
+            }
+            for (;c<d.C;++c) for(int u=0;u<4;++u) dst[size_t(t+u)*row+(d.dense?c:PosOf(c))]=src[size_t(c)*d.T+t+u];
+        }
+        for (;t<d.T;++t) for(int c=0;c<d.C;++c) dst[size_t(t)*row+(d.dense?c:PosOf(c))]=src[size_t(c)*d.T+t];
+        return;
+    }
+#endif
+    for (int t=0;t<d.T;++t) {
+        if (!d.transpose) {
+            int c=0;
+#if defined(__aarch64__)
+            for (;c+4<=d.C;c+=4) vst1q_u16(dst+size_t(t)*row+PosOf(c),vcombine_u16(vld1_u16(src+size_t(t)*d.C+c),vdup_n_u16(0)));
+#endif
+            for (;c<d.C;++c) dst[size_t(t)*row+(d.dense?c:PosOf(c))]=src[size_t(t)*d.C+c];
+        } else {
+            for (int c=0;c<d.C;++c) dst[size_t(t)*row+(d.dense?c:PosOf(c))]=src[size_t(c)*d.T+t];
+        }
+    }
+}
+static void unpack_half(const MtIoDesc& d,const uint16_t* src,uint16_t* dst) {
+    if (d.dense==3) {
+        int size=mt_tree_size(d.T);
+        for(int t=0;t<d.T;++t) std::copy_n(src+size_t(mt_tree_row(t,size))*d.P,d.C,dst+size_t(t)*d.C);
+        return;
+    }
+    if (d.dense==2) {
+        for(int t=0;t<d.T;++t)for(int c=0;c<d.C;c+=8) {
+            int valid=std::min(8,d.C-c);
+            const auto* in=src+(size_t(c/8)*d.P+t)*8;
+            if(!d.transpose)std::copy_n(in,valid,dst+size_t(t)*d.C+c);
+            else for(int i=0;i<valid;++i)dst[size_t(c+i)*d.T+t]=in[i];
+        }
+        return;
+    }
+    const int row=d.dense?d.P:2*d.P;
+    if (d.dense && !d.transpose) {
+        for (int t=0;t<d.T;++t) { if (!d.transpose) std::copy_n(src+size_t(t)*row,d.C,dst+size_t(t)*d.C); else for (int c=0;c<d.C;++c) dst[size_t(c)*d.T+t]=src[size_t(t)*row+c]; }
+        return;
+    }
+#if defined(__aarch64__)
+    if (d.transpose) {
+        int t=0;
+        for (;t+4<=d.T;t+=4) {
+            int c=0;
+            for (;c+4<=d.C;c+=4) {
+                uint16x4_t a=vld1_u16(src+size_t(t)*row+(d.dense?c:PosOf(c))),b=vld1_u16(src+size_t(t+1)*row+(d.dense?c:PosOf(c)));
+                uint16x4_t e=vld1_u16(src+size_t(t+2)*row+(d.dense?c:PosOf(c))),f=vld1_u16(src+size_t(t+3)*row+(d.dense?c:PosOf(c)));
+                transpose4_half(a,b,e,f);
+                vst1_u16(dst+size_t(c)*d.T+t,a); vst1_u16(dst+size_t(c+1)*d.T+t,b);
+                vst1_u16(dst+size_t(c+2)*d.T+t,e); vst1_u16(dst+size_t(c+3)*d.T+t,f);
+            }
+            for (;c<d.C;++c) for(int u=0;u<4;++u) dst[size_t(c)*d.T+t+u]=src[size_t(t+u)*row+(d.dense?c:PosOf(c))];
+        }
+        for (;t<d.T;++t) for(int c=0;c<d.C;++c) dst[size_t(c)*d.T+t]=src[size_t(t)*row+(d.dense?c:PosOf(c))];
+        return;
+    }
+#endif
+    for (int t=0;t<d.T;++t) {
+        if (!d.transpose) {
+            int c=0;
+#if defined(__aarch64__)
+            for (;c+4<=d.C;c+=4) vst1_u16(dst+size_t(t)*d.C+c,vld1_u16(src+size_t(t)*row+(d.dense?c:PosOf(c))));
+#endif
+            for (;c<d.C;++c) dst[size_t(t)*d.C+c]=src[size_t(t)*row+(d.dense?c:PosOf(c))];
+        } else {
+            for (int c=0;c<d.C;++c) dst[size_t(c)*d.T+t]=src[size_t(t)*row+(d.dense?c:PosOf(c))];
+        }
+    }
+}
+
+template<typename T> static int mt_graph_run_once(MtGraphRuntime* rt, void* arena, const void* constants,
+                            const T* const* inputs, T* const* outputs, bool fast) {
     if (!rt || !rt->ctx || !rt->domain || !rt->arena.vaddr || !arena ||
         !constants || !inputs || !outputs)
         return -1;
@@ -763,8 +1047,16 @@ static int mt_graph_run_once(MtGraphRuntime* rt, void* arena, const void* consta
     /* pack inputs into expanded FP16 canonical layout */
     for (size_t idx = 0; idx < rt->inputs.size(); ++idx) {
         const MtIoDesc& d = rt->inputs[idx];
-        const float* src = inputs[idx];
         uint16_t* dst = reinterpret_cast<uint16_t*>(base + d.off);
+        if constexpr(std::is_same_v<T,uint16_t>) { pack_half(d,inputs[idx],dst); }
+        else {
+        const float* src = inputs[idx];
+        if (d.dense) { std::vector<uint16_t> half(size_t(d.T)*d.C); for (size_t i=0;i<half.size();++i) half[i]=float_to_half(src[i]); pack_half(d,half.data(),dst); continue; }
+#if defined(__aarch64__)
+        if (fast) { pack_fast(d,src,dst); continue; }
+#else
+        (void)fast;
+#endif
         const int row_halfs = 2 * d.P;
         for (int t = 0; t < d.T; ++t) {
             uint16_t* row = dst + size_t(t) * row_halfs;
@@ -775,10 +1067,11 @@ static int mt_graph_run_once(MtGraphRuntime* rt, void* arena, const void* consta
                 row[PosOf(c)] = float_to_half(v);
             }
         }
+        }
     }
     /* flush input spans to device */
     for (const auto& d : rt->inputs) {
-        uint64_t bytes = uint64_t(d.T) * 2 * d.P * 2;
+        uint64_t bytes = mt_io_bytes(d);
         rk_npu_mem view{};
         int rc = rk_npu_mem_view(&rt->arena, d.off, bytes, &view);
         if (rc) return rc;
@@ -818,7 +1111,7 @@ static int mt_graph_run_once(MtGraphRuntime* rt, void* arena, const void* consta
 
     /* invalidate and unpack outputs */
     for (const auto& d : rt->outputs) {
-        uint64_t bytes = uint64_t(d.T) * 2 * d.P * 2;
+        uint64_t bytes = mt_io_bytes(d);
         rk_npu_mem view{};
         int rc = rk_npu_mem_view(&rt->arena, d.off, bytes, &view);
         if (rc) return rc;
@@ -828,7 +1121,13 @@ static int mt_graph_run_once(MtGraphRuntime* rt, void* arena, const void* consta
     for (size_t idx = 0; idx < rt->outputs.size(); ++idx) {
         const MtIoDesc& d = rt->outputs[idx];
         const uint16_t* src = reinterpret_cast<const uint16_t*>(base + d.off);
+        if constexpr(std::is_same_v<T,uint16_t>) { unpack_half(d,src,outputs[idx]); }
+        else {
         float* dst = outputs[idx];
+        if (d.dense) { std::vector<uint16_t> half(size_t(d.T)*d.C); unpack_half(d,src,half.data()); for (size_t i=0;i<half.size();++i) dst[i]=half_to_float(half[i]); continue; }
+#if defined(__aarch64__)
+        if (fast) { unpack_fast(d,src,dst); continue; }
+#endif
         const int row_halfs = 2 * d.P;
         for (int t = 0; t < d.T; ++t) {
             const uint16_t* row = src + size_t(t) * row_halfs;
@@ -837,6 +1136,7 @@ static int mt_graph_run_once(MtGraphRuntime* rt, void* arena, const void* consta
                 if (d.transpose) dst[size_t(c) * d.T + t] = v;
                 else dst[size_t(t) * d.C + c] = v;
             }
+        }
         }
     }
     static int dump_once = 0;
@@ -868,15 +1168,29 @@ static int mt_restore_arena(MtGraphRuntime* rt, const void* constants) {
     return rk_npu_mem_sync(rt->ctx, &rt->arena, RK_NPU_SYNC_TO_DEVICE);
 }
 
-extern "C" int mt_graph_run(MtGraphRuntime* rt, void* arena, const void* constants,
-                            const float* const* inputs, float* const* outputs) {
-    int rc = mt_graph_run_once(rt, arena, constants, inputs, outputs);
+template<typename T> static int mt_graph_run_impl(MtGraphRuntime* rt, void* arena, const void* constants,
+                            const T* const* inputs, T* const* outputs, bool fast) {
+    int rc = mt_graph_run_once(rt, arena, constants, inputs, outputs, fast);
     if (rc != -1000 - ETIMEDOUT) return rc;
 
     std::fprintf(stderr, "NPU submit timed out; restoring arena and replaying graph once\n");
     rc = mt_restore_arena(rt, constants);
     if (rc) return rc;
-    rc = mt_graph_run_once(rt, arena, constants, inputs, outputs);
+    rc = mt_graph_run_once(rt, arena, constants, inputs, outputs, fast);
     if (rc == 0) ++g_prof_recovered;
     return rc;
+}
+
+extern "C" int mt_graph_run(MtGraphRuntime* rt,void* arena,const void* constants,
+                            const float* const* inputs,float* const* outputs) {
+    return mt_graph_run_impl(rt,arena,constants,inputs,outputs,false);
+}
+
+extern "C" int mt_graph_run_fast(MtGraphRuntime* rt,void* arena,const void* constants,
+                                 const float* const* inputs,float* const* outputs) {
+    return mt_graph_run_impl(rt,arena,constants,inputs,outputs,true);
+}
+extern "C" int mt_graph_run_half(MtGraphRuntime* rt,void* arena,const void* constants,
+                                 const uint16_t* const* inputs,uint16_t* const* outputs) {
+    return mt_graph_run_impl(rt,arena,constants,inputs,outputs,false);
 }
