@@ -199,6 +199,7 @@ elseif(RK_NPU_SOC STREQUAL "rk3562")
        src/rk_npu_dw_sep_f16.cpp)
   list(APPEND RK_NPU_PUBLIC_HEADERS include/rk_npu_rk3562.h
        include/rk_npu_rk3562_ops.h
+       include/rk_npu_rk3562_direct.h
        include/rk_npu_dw_sep_f16.h)
 else()
   list(APPEND RK_NPU_SRCS src/rk_npu_device_plan_generic.cpp)

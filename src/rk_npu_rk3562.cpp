@@ -1,4 +1,5 @@
 #include "rk_npu_rk3562.h"
+#include "rk_npu_rk3562_direct.h"
 #include "rk_npu_swiglu_fp32_neon.h"
 #include "rk_npu_rk3562_gemm.h"
 #include "rk_npu_rk3562_packed_kv.h"
@@ -1239,6 +1240,7 @@ struct PlanImpl {
     rk_npu_rk3562_packed_b* owned_b = nullptr;
     bool dynamic_b = true;
     bool half_output = false;
+    bool direct_ready = false;
     int op = 0;
     int gelu = 0;
 
@@ -1735,8 +1737,7 @@ int stream_swiglu(const StreamPlan& plan, const TileBuffers& buffers,
                                                      vld1q_f32(col + width + n + i * 4)));
                 }
                 rknpu2_matmul_open::detail::swiglu_fp32::apply16<false>(gates, ups, y);
-                vst1q_f32_x4(line + n, {vld1q_f32(y), vld1q_f32(y + 4), vld1q_f32(y + 8),
-                                        vld1q_f32(y + 12)});
+                vst1q_f32_x4(line + n, ((float32x4x4_t){{vld1q_f32(y), vld1q_f32(y + 4), vld1q_f32(y + 8), vld1q_f32(y + 12)}}));
             }
         } else if (rows >= 16 && width >= 1024) {
             // Prefill: a column group's rows are one run of the accumulators
@@ -2522,6 +2523,71 @@ extern "C" int rk_npu_rk3562_f16_chain_ws_run_dev_c(
     return rc;
 }
 
+static bool chain_ws_single_tile(const rk_npu_rk3562_f16_chain_ws* ws, int i) {
+    if (!ws || i < 0 || i >= int(ws->tb.size())) return false;
+    const TileBuffers& tb = *ws->tb[size_t(i)];
+    const int M = ws->M[size_t(i)], N = ws->N[size_t(i)], K = ws->K[size_t(i)];
+    if (tb.wide || tb.gelu || tb.fuse_add || tb.bias_static || tb.has_bias) return false;
+    if (M <= 0 || N <= 0 || K <= 0) return false;
+    if (tb.tile_n != size_t(N) || tb.tile_m < size_t(M) || tb.tile_k < size_t(K)) return false;
+    if ((size_t(M) + tb.tile_m - 1) / tb.tile_m != 1 ||
+        (size_t(K) + tb.tile_k - 1) / tb.tile_k != 1) return false;
+    return true;
+}
+
+extern "C" int rk_npu_rk3562_f16_chain_ws_direct_prepare(
+    rk_npu_rk3562_f16_chain_ws* ws) {
+    if (!ws || ws->total != int(ws->tb.size()) || ws->total <= 0) return RK_NPU_ERR_PARAM;
+    for (int i = 0; i < ws->total; ++i) {
+        if (!chain_ws_single_tile(ws, i)) return RK_NPU_ERR_PARAM;
+        const TileBuffers& tb = *ws->tb[size_t(i)];
+        if (!tb.a.vaddr || !tb.c.vaddr || !tb.task.obj_addr || !ws->task.obj_addr)
+            return RK_NPU_ERR_PARAM;
+        std::memset(tb.a.vaddr, 0, tb.tile_m * tb.tile_k * sizeof(uint16_t));
+    }
+    return RK_NPU_OK;
+}
+
+extern "C" void* rk_npu_rk3562_f16_chain_ws_direct_input(
+    const rk_npu_rk3562_f16_chain_ws* ws, int index, int* tile_k) {
+    if (!chain_ws_single_tile(ws, index)) return nullptr;
+    const TileBuffers& tb = *ws->tb[size_t(index)];
+    if (tile_k) *tile_k = int(tb.tile_k);
+    return tb.a.vaddr;
+}
+
+extern "C" const float* rk_npu_rk3562_f16_chain_ws_direct_output(
+    const rk_npu_rk3562_f16_chain_ws* ws, int index, int* row_stride) {
+    if (!chain_ws_single_tile(ws, index)) return nullptr;
+    const TileBuffers& tb = *ws->tb[size_t(index)];
+    if (row_stride) *row_stride = int(tb.tile_n);
+    return static_cast<const float*>(tb.c.vaddr);
+}
+
+extern "C" int rk_npu_rk3562_f16_chain_ws_direct_run(
+    rk_npu_rk3562_f16_chain_ws* ws, int count) {
+    if (!ws || count <= 0 || count != int(ws->tb.size()) || ws->total != count)
+        return RK_NPU_ERR_PARAM;
+    for (int i = 0; i < count; ++i) {
+        if (!chain_ws_single_tile(ws, i)) return RK_NPU_ERR_PARAM;
+        const TileBuffers& tb = *ws->tb[size_t(i)];
+        const int rc = sync_prefix(ws->domain->ctx, tb.a,
+                                   tb.tile_m * tb.tile_k * sizeof(uint16_t),
+                                   RK_NPU_SYNC_TO_DEVICE);
+        if (rc != RK_NPU_OK) return rc;
+    }
+    int rc = rknpu2_matmul_open::detail::do_submit(
+        ws->domain->ctx->fd, ws->task.obj_addr, ws->total, 0, 6000, true);
+    if (rc != RK_NPU_OK) return rc;
+    for (int i = 0; i < count; ++i) {
+        const TileBuffers& tb = *ws->tb[size_t(i)];
+        rc = sync_prefix(ws->domain->ctx, tb.c, tb.tile_m * tb.tile_n * sizeof(float),
+                         RK_NPU_SYNC_FROM_DEVICE);
+        if (rc != RK_NPU_OK) return rc;
+    }
+    return RK_NPU_OK;
+}
+
 extern "C" void rk_npu_rk3562_f16_chain_ws_free(rk_npu_rk3562_f16_chain_ws* ws) {
     if (!ws) return;
     if (ws->task.handle) rk_npu_mem_free(ws->domain->ctx, &ws->task);
@@ -3186,6 +3252,75 @@ extern "C" int rk_npu_rk3562_gemm_plan_pack_b(
                                           512 * 1024);
     if (!p->owned_b) return RK_NPU_ERR_NOMEM;
     return rk_npu_rk3562_packed_b_upload(p->owned_b, b);
+}
+
+extern "C" int rk_npu_rk3562_gemm_plan_direct_prepare(
+    rk_npu_rk3562_gemm_plan* plan, int M) {
+    if (!plan || !plan->impl || M <= 0) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    if (M != p->M || !p->owned_b || p->dynamic_b || p->half_output ||
+        p->op != 0 || p->gelu != 0 || p->buffers.wide || p->buffers.gelu ||
+        p->buffers.fuse_add || p->buffers.bias_static ||
+        p->m_tiles != 1 || p->k_tiles != 1 || p->n_tiles != 1 ||
+        p->buffers.tile_n != size_t(p->N) || p->buffers.tile_m < size_t(p->M))
+        return RK_NPU_ERR_PARAM;
+    const auto* pb = static_cast<const PackedBImpl*>(p->owned_b->impl);
+    if (!pb || !pb->uploaded || pb->segments.empty() || !p->buffers.commands.vaddr ||
+        !p->buffers.task.vaddr || !p->buffers.a.vaddr || !p->buffers.c.vaddr)
+        return RK_NPU_ERR_PARAM;
+    auto* words = static_cast<uint64_t*>(p->buffers.commands.vaddr);
+    auto* tasks = static_cast<rknpu_task*>(p->buffers.task.vaddr);
+    const size_t body = p->buffers.body_words;
+    words[p->buffers.weight_word] =
+        E(0x0201, WeightAddressReg, uint32_t(pb->segments[0].dma_addr));
+    words[p->buffers.input_word] =
+        E(0x0201, InputAddressReg, uint32_t(p->buffers.a.dma_addr));
+    auto* tail = words + body;
+    tail[0] = E(T_NOP, 0, 0);
+    tail[1] = E(T_PC_REG, R_PC_REGISTER_AMOUNTS, 0);
+    tail[2] = E(T_VERSION, 0, 0);
+    tail[3] = E(T_PC, R_OPERATION_ENABLE, p->buffers.enable);
+    tasks[0].regcfg_amount = uint32_t(body);
+    std::memset(p->buffers.a.vaddr, 0,
+                size_t(p->tile_m) * p->tile_k * sizeof(uint16_t));
+    const int rc = sync_prefix(p->domain->ctx, p->buffers.commands,
+                               (body + 4) * sizeof(uint64_t),
+                               RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+    p->direct_ready = true;
+    return RK_NPU_OK;
+}
+
+extern "C" void* rk_npu_rk3562_gemm_plan_direct_input(
+    const rk_npu_rk3562_gemm_plan* plan) {
+    if (!plan || !plan->impl) return nullptr;
+    const auto* p = static_cast<const PlanImpl*>(plan->impl);
+    return p->direct_ready ? p->buffers.a.vaddr : nullptr;
+}
+
+extern "C" const float* rk_npu_rk3562_gemm_plan_direct_output(
+    const rk_npu_rk3562_gemm_plan* plan) {
+    if (!plan || !plan->impl) return nullptr;
+    const auto* p = static_cast<const PlanImpl*>(plan->impl);
+    return p->direct_ready ? static_cast<const float*>(p->buffers.c.vaddr) : nullptr;
+}
+
+extern "C" int rk_npu_rk3562_gemm_plan_direct_run(
+    rk_npu_rk3562_gemm_plan* plan, int M, int sync_output) {
+    if (!plan || !plan->impl || M <= 0) return RK_NPU_ERR_PARAM;
+    auto* p = static_cast<PlanImpl*>(plan->impl);
+    if (!p->direct_ready || M != p->M) return RK_NPU_ERR_PARAM;
+    int rc = sync_prefix(p->domain->ctx, p->buffers.a,
+                         size_t(p->tile_m) * p->tile_k * sizeof(uint16_t),
+                         RK_NPU_SYNC_TO_DEVICE);
+    if (rc != RK_NPU_OK) return rc;
+    rc = rknpu2_matmul_open::detail::do_submit(
+        p->domain->ctx->fd, p->buffers.task.obj_addr, 1, 0, 6000, true);
+    if (rc != RK_NPU_OK) return rc;
+    if (!sync_output) return RK_NPU_OK;
+    return sync_prefix(p->domain->ctx, p->buffers.c,
+                       size_t(p->tile_m) * p->tile_n * sizeof(float),
+                       RK_NPU_SYNC_FROM_DEVICE);
 }
 
 extern "C" int rk_npu_rk3562_gemm_plan_run(
