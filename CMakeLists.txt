@@ -253,8 +253,26 @@ else()
 endif()
 
 include(GNUInstallDirs)
+option(RK_NPU_INSTALL_BUNDLE "Install librk_npu_matmul.so under install/<system>_<compiler>_<platform>/<soc>" OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+  if(CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
+    set(RK_NPU_INSTALL_PLATFORM Android32)
+  else()
+    set(RK_NPU_INSTALL_PLATFORM Android64)
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$" OR CMAKE_C_COMPILER MATCHES "aarch64")
+  set(RK_NPU_INSTALL_PLATFORM aarch64)
+else()
+  set(RK_NPU_INSTALL_PLATFORM x86_64)
+endif()
+if(RK_NPU_INSTALL_BUNDLE AND CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+  set(CMAKE_INSTALL_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/install/${CMAKE_SYSTEM_NAME}_${CMAKE_C_COMPILER_VERSION}_${RK_NPU_INSTALL_PLATFORM}/${RK_NPU_SOC}"
+      CACHE PATH "Install prefix" FORCE)
+endif()
+set(RK_NPU_INSTALL_LIBDIR "${CMAKE_INSTALL_LIBDIR}" CACHE STRING "Install destination for librk_npu_matmul.so under the install prefix")
+message(STATUS "rk_npu_matmul install prefix: ${CMAKE_INSTALL_PREFIX}")
 install(TARGETS rk_npu_matmul
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${RK_NPU_INSTALL_LIBDIR}
         PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 if(RK_NPU_ENABLE_TRACE)
   install(TARGETS rk_npu_trace LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})

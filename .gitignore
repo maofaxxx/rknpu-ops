@@ -1,5 +1,6 @@
 # Standalone checkout build products and local caches.
 /build*/
+/install/
 /CMakeFiles/
 /CMakeCache.txt
 /cmake_install.cmake
